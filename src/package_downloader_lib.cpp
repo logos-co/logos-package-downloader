@@ -1371,6 +1371,12 @@ struct PackageDownloaderLib::Impl {
 
     // Caches: url -> body
     std::unordered_map<std::string, std::string> indexJsonByRepoUrl;
+    // The source of each cached index, by repository URL.
+    struct IndexSource {
+        std::string source;         // "logos" or "http"
+        std::string fallbackError;  // the Logos Storage error when http served the index
+    };
+    std::unordered_map<std::string, IndexSource> indexSourceByRepoUrl;
     // Repos whose index fetch last failed: reading one later changes the catalog.
     std::unordered_set<std::string> failedIndexRepoUrls;
     std::atomic<uint64_t> catalogRevision{0};
@@ -1463,16 +1469,21 @@ struct PackageDownloaderLib::Impl {
         std::string body;
         std::string error;
         bool fetched = false;
+        IndexSource indexSource;
 
         if (!storageUrl.empty()) {
             const FetchResult result = storage->get(storageUrl, body);
             fetched = result.ok;
-            if (!fetched) {
+            if (fetched) {
+                indexSource.source = "logos";
+            } else {
                 error = storageUrl + (result.error.empty() ? "" : " - " + result.error);
             }
         }
 
         if (!fetched && !httpsUrl.empty()) {
+            indexSource.source = "http";
+            indexSource.fallbackError = error;
             body.clear();
             const FetchResult result = f->get(httpsUrl, body);
             fetched = result.ok;
@@ -1498,6 +1509,7 @@ struct PackageDownloaderLib::Impl {
 
         std::lock_guard<std::mutex> lock(mu);
         indexJsonByRepoUrl[r.url] = body;
+        indexSourceByRepoUrl[r.url] = indexSource;
         if (failedIndexRepoUrls.erase(r.url)) ++catalogRevision;
         return body;
     }
@@ -1550,6 +1562,7 @@ struct PackageDownloaderLib::Impl {
 
     void clearCaches() {
         indexJsonByRepoUrl.clear();
+        indexSourceByRepoUrl.clear();
         failedIndexRepoUrls.clear();
     }
 
@@ -1872,7 +1885,17 @@ static json repositoriesJson(const RepositoryRegistry& registry) {
 
 std::string PackageDownloaderLib::listRepositoriesJson() {
     impl_->ensureMetadata();
-    return repositoriesJson(impl_->registry).dump();
+    json arr = repositoriesJson(impl_->registry);
+
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    for (auto& e : arr) {
+        const auto it = impl_->indexSourceByRepoUrl.find(e["url"].get<std::string>());
+        const bool known = it != impl_->indexSourceByRepoUrl.end();
+        e["indexSource"] = known ? it->second.source : "";
+        e["indexFallbackError"] = known ? it->second.fallbackError : "";
+    }
+
+    return arr.dump();
 }
 
 // The repositories whose indexes a full catalog build reads: enabled, with a

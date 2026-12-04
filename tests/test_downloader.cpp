@@ -4205,3 +4205,26 @@ TEST(IndexAddresses, WithoutIndexUrlsTheIndexComesFromIndexUrl) {
         EXPECT_TRUE(catalogHas(lib, "index_url_module")) << lgpd::downloadSourceName(source);
     }
 }
+
+TEST(IndexAddresses, ListRepositoriesSaysTheIndexCameFromLogosStorage) {
+    auto storage = std::make_shared<IndexStorageFetcher>();
+    storage->index = indexBody("storage_module");
+    lgpd::PackageDownloaderLib lib;
+    setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
+
+    EXPECT_EQ(lib.refreshCatalogs(), "");
+    const json repo = repoByUrl(lib, lgpd::kDefaultRepositoryUrl);
+    EXPECT_EQ(repo["indexSource"], "logos");
+    EXPECT_EQ(repo["indexFallbackError"], "");
+}
+
+TEST(IndexAddresses, ListRepositoriesSaysWhyTheIndexFellBackToHttp) {
+    auto storage = std::make_shared<IndexStorageFetcher>();
+    lgpd::PackageDownloaderLib lib;
+    setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
+
+    EXPECT_EQ(lib.refreshCatalogs(), "");
+    const json repo = repoByUrl(lib, lgpd::kDefaultRepositoryUrl);
+    EXPECT_EQ(repo["indexSource"], "http");
+    EXPECT_EQ(repo["indexFallbackError"], "logos:testnet:K - no name record");
+}
