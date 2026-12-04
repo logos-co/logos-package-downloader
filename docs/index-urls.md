@@ -26,7 +26,7 @@ source, and it falls back from Logos Storage to HTTP.
 |-----------------|------------|
 | `any`   | the storage URL, then the HTTP URL |
 | `logos` | the storage URL only: HTTP is never used |
-| `http`  | the HTTP URL only: the storage node is never asked |
+| `http`  | the HTTP URL only: the storage node is never used |
 
 A repository without `indexUrls` gets its index from `indexUrl` over HTTP,
 whatever the download source.
@@ -35,6 +35,6 @@ whatever the download source.
 
 - A name that doesn't resolve fails: no peer replied, or the name has no
   record. With `any`, the client then tries the HTTP URL.
-- When every URL tried fails, the index fetch fails. The error names each
-  URL that failed and why.
+- When every URL tried fails, the index fetch fails. The error gives each
+  URL that failed, with the reason.
 - With `logos`, when there is no storage URL, the index fetch fails.
