@@ -1,4 +1,4 @@
-# Index URLs
+# Index
 
 A repository can publish its index on Logos Storage and over HTTP. The client
 gets the index the same way it downloads a package: it follows the download
