@@ -1428,7 +1428,7 @@ struct PackageDownloaderLib::Impl {
             storage = storageFetcher;
         }
 
-        // A repository without indexUrls has no storage address: its index
+        // A repository without indexUrls has no storage URL: its index
         // comes from indexUrl over HTTP, whatever the source.
         const DownloadSource source =
             r.indexUrls.empty() ? DownloadSource::Http : registry.downloadSource();

@@ -3903,10 +3903,10 @@ fs::path concurrencyConfig() {
 
 }  // namespace
 
-// ─── Index addresses ──────────────────────────────────────────────────────────
+// ─── Index URLs ───────────────────────────────────────────────────────────────
 //
-// `logos-repo.json#indexUrls` gives a storage address and an HTTP address of
-// the index. The download source picks them (docs/index-addresses.md).
+// `logos-repo.json#indexUrls` gives a storage URL and an HTTP URL of the
+// index. The download source picks them (docs/index-urls.md).
 
 namespace {
 
@@ -3949,7 +3949,7 @@ std::string indexBody(const char* package) {
 }
 
 // The default repository, with `indexUrls` = [logos, https] unless `withIndexUrls`
-// is false. Both addresses and `indexUrl` serve their own package.
+// is false. Both URLs and `indexUrl` serve their own package.
 void setUpIndexLib(lgpd::PackageDownloaderLib& lib, std::shared_ptr<IndexStorageFetcher> storage,
                    lgpd::DownloadSource source, bool withIndexUrls = true) {
     auto http = std::make_shared<MockFetcher>();
@@ -4142,7 +4142,7 @@ TEST(Concurrency, AtMostEightFetchesRunAtOnce) {
     std::error_code ec; fs::remove(cfg, ec);
 }
 
-TEST(IndexAddresses, AnyPrefersLogosStorage) {
+TEST(IndexUrls, AnyPrefersLogosStorage) {
     auto storage = std::make_shared<IndexStorageFetcher>();
     storage->index = indexBody("storage_module");
     lgpd::PackageDownloaderLib lib;
@@ -4153,7 +4153,7 @@ TEST(IndexAddresses, AnyPrefersLogosStorage) {
     EXPECT_FALSE(catalogHas(lib, "http_module"));
 }
 
-TEST(IndexAddresses, AnyFallsBackToHttpWhenTheNameDoesNotResolve) {
+TEST(IndexUrls, AnyFallsBackToHttpWhenTheNameDoesNotResolve) {
     auto storage = std::make_shared<IndexStorageFetcher>();
     lgpd::PackageDownloaderLib lib;
     setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
@@ -4163,7 +4163,7 @@ TEST(IndexAddresses, AnyFallsBackToHttpWhenTheNameDoesNotResolve) {
     EXPECT_TRUE(catalogHas(lib, "http_module"));
 }
 
-TEST(IndexAddresses, LogosNeverUsesHttpAndSaysWhichAddressFailed) {
+TEST(IndexUrls, LogosNeverUsesHttpAndSaysWhichUrlFailed) {
     auto storage = std::make_shared<IndexStorageFetcher>();
     lgpd::PackageDownloaderLib lib;
     setUpIndexLib(lib, storage, lgpd::DownloadSource::Logos);
@@ -4173,7 +4173,7 @@ TEST(IndexAddresses, LogosNeverUsesHttpAndSaysWhichAddressFailed) {
     EXPECT_FALSE(catalogHas(lib, "http_module"));
 }
 
-TEST(IndexAddresses, LogosWithoutAStorageAddressFails) {
+TEST(IndexUrls, LogosWithoutAStorageUrlFails) {
     lgpd::PackageDownloaderLib lib;
     setUpIndexLib(lib, nullptr, lgpd::DownloadSource::Logos);
 
@@ -4182,7 +4182,7 @@ TEST(IndexAddresses, LogosWithoutAStorageAddressFails) {
     EXPECT_FALSE(catalogHas(lib, "http_module"));
 }
 
-TEST(IndexAddresses, HttpNeverAsksTheStorageNode) {
+TEST(IndexUrls, HttpNeverAsksTheStorageNode) {
     auto storage = std::make_shared<IndexStorageFetcher>();
     storage->index = indexBody("storage_module");
     lgpd::PackageDownloaderLib lib;
@@ -4194,7 +4194,7 @@ TEST(IndexAddresses, HttpNeverAsksTheStorageNode) {
     EXPECT_TRUE(catalogHas(lib, "http_module"));
 }
 
-TEST(IndexAddresses, WithoutIndexUrlsTheIndexComesFromIndexUrl) {
+TEST(IndexUrls, WithoutIndexUrlsTheIndexComesFromIndexUrl) {
     for (auto source : {lgpd::DownloadSource::Any, lgpd::DownloadSource::Logos,
                         lgpd::DownloadSource::Http}) {
         auto storage = std::make_shared<IndexStorageFetcher>();
@@ -4206,7 +4206,7 @@ TEST(IndexAddresses, WithoutIndexUrlsTheIndexComesFromIndexUrl) {
     }
 }
 
-TEST(IndexAddresses, ListRepositoriesSaysTheIndexCameFromLogosStorage) {
+TEST(IndexUrls, ListRepositoriesSaysTheIndexCameFromLogosStorage) {
     auto storage = std::make_shared<IndexStorageFetcher>();
     storage->index = indexBody("storage_module");
     lgpd::PackageDownloaderLib lib;
@@ -4218,7 +4218,7 @@ TEST(IndexAddresses, ListRepositoriesSaysTheIndexCameFromLogosStorage) {
     EXPECT_EQ(repo["indexFallbackError"], "");
 }
 
-TEST(IndexAddresses, ListRepositoriesSaysWhyTheIndexFellBackToHttp) {
+TEST(IndexUrls, ListRepositoriesSaysWhyTheIndexFellBackToHttp) {
     auto storage = std::make_shared<IndexStorageFetcher>();
     lgpd::PackageDownloaderLib lib;
     setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
