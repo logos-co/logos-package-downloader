@@ -15,7 +15,7 @@ source, and it falls back from Logos Storage to HTTP.
   clients read only `indexUrl`.
 - When `indexUrls` is not a list, the client ignores it.
 
-## Which URL the client uses
+## Download source
 
 - The storage URL is the `logos:` entry of `indexUrls` on the storage node's
   network.
