@@ -1374,7 +1374,7 @@ struct PackageDownloaderLib::Impl {
     // The source of each cached index, by repository URL.
     struct IndexSource {
         std::string source;         // "logos" or "http"
-        std::string fallbackError;  // the Logos Storage error when http served the index
+        std::string storageError;   // the Logos Storage error when http served the index
     };
     std::unordered_map<std::string, IndexSource> indexSourceByRepoUrl;
     // Repos whose index fetch last failed: reading one later changes the catalog.
@@ -1483,7 +1483,7 @@ struct PackageDownloaderLib::Impl {
 
         if (!fetched && !httpsUrl.empty()) {
             indexSource.source = "http";
-            indexSource.fallbackError = error;
+            indexSource.storageError = error;
             body.clear();
             const FetchResult result = f->get(httpsUrl, body);
             fetched = result.ok;
@@ -1892,7 +1892,7 @@ std::string PackageDownloaderLib::listRepositoriesJson() {
         const auto it = impl_->indexSourceByRepoUrl.find(e["url"].get<std::string>());
         const bool known = it != impl_->indexSourceByRepoUrl.end();
         e["indexSource"] = known ? it->second.source : "";
-        e["indexFallbackError"] = known ? it->second.fallbackError : "";
+        e["indexStorageError"] = known ? it->second.storageError : "";
     }
 
     return arr.dump();

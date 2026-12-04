@@ -325,11 +325,11 @@ public:
     /// `{ url, sourceOwner, sourceRepo, sourceHost, enabled, isDefault,
     ///    name, displayName, description, homepage, indexUrl,
     ///    trustedSignerDids[], resolveError, includesUrl, includes[],
-    ///    includeWarnings[], indexSource, indexFallbackError }`.
+    ///    includeWarnings[], indexSource, indexStorageError }`.
     ///
     /// `indexSource` says where the repository's index came from: "logos"
     /// (Logos Storage), "http", or "" when it was not fetched yet or the
-    /// fetch failed. `indexFallbackError` is the Logos Storage error when the
+    /// fetch failed. `indexStorageError` is the Logos Storage error when the
     /// index came from http after Logos Storage failed, otherwise "".
     ///
     /// `includes[]` lists the catalogs this one draws from AS RESOLVED, each

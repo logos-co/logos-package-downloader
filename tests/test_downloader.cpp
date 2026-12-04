@@ -4215,7 +4215,7 @@ TEST(IndexUrls, ListRepositoriesSaysTheIndexCameFromLogosStorage) {
     EXPECT_EQ(lib.refreshCatalogs(), "");
     const json repo = repoByUrl(lib, lgpd::kDefaultRepositoryUrl);
     EXPECT_EQ(repo["indexSource"], "logos");
-    EXPECT_EQ(repo["indexFallbackError"], "");
+    EXPECT_EQ(repo["indexStorageError"], "");
 }
 
 TEST(IndexUrls, ListRepositoriesSaysWhyTheIndexFellBackToHttp) {
@@ -4226,5 +4226,5 @@ TEST(IndexUrls, ListRepositoriesSaysWhyTheIndexFellBackToHttp) {
     EXPECT_EQ(lib.refreshCatalogs(), "");
     const json repo = repoByUrl(lib, lgpd::kDefaultRepositoryUrl);
     EXPECT_EQ(repo["indexSource"], "http");
-    EXPECT_EQ(repo["indexFallbackError"], "logos:testnet:K - no name record");
+    EXPECT_EQ(repo["indexStorageError"], "logos:testnet:K - no name record");
 }
