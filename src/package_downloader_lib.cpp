@@ -783,6 +783,14 @@ bool parseLogosRepoJson(const std::string& body, Repository& dst, std::string& e
         dst.includes.clear();
         dst.includeWarnings.clear();
         dst.includesUrl.clear();
+        dst.indexUrls.clear();
+        if (j.contains("indexUrls") && j["indexUrls"].is_array()) {
+            for (const auto& u : j["indexUrls"]) {
+                if (u.is_string()) {
+                    dst.indexUrls.push_back(u.get<std::string>());
+                }
+            }
+        }
         if (j.contains("includesUrl")) {
             // Checked before value(): a non-string here would throw out of the
             // whole parse and drop a repository that is otherwise fine.
@@ -960,6 +968,7 @@ struct RepositoryRegistry::Impl {
         parsed.description.clear();
         parsed.homepage.clear();
         parsed.indexUrl.clear();
+        parsed.indexUrls.clear();
         parsed.includesUrl.clear();
         parsed.trustedSignerDids.clear();
         if (!parseLogosRepoJson(body, parsed, err)) {
@@ -1362,6 +1371,12 @@ struct PackageDownloaderLib::Impl {
 
     // Caches: url -> body
     std::unordered_map<std::string, std::string> indexJsonByRepoUrl;
+    // The source of each cached index, by repository URL.
+    struct IndexSource {
+        std::string source;         // "logos" or "http"
+        std::string storageError;   // the Logos Storage error when http served the index
+    };
+    std::unordered_map<std::string, IndexSource> indexSourceByRepoUrl;
     // Repos whose index fetch last failed: reading one later changes the catalog.
     std::unordered_set<std::string> failedIndexRepoUrls;
     std::atomic<uint64_t> catalogRevision{0};
@@ -1407,22 +1422,94 @@ struct PackageDownloaderLib::Impl {
             if (it != indexJsonByRepoUrl.end()) return it->second;
             f = fetcher;
         }
-        std::string body;
-        FetchResult result = f->get(r.indexUrl, body);
+        std::shared_ptr<Fetcher> storage;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            storage = storageFetcher;
+        }
 
-        if (!result.ok) {
+        // A repository without indexUrls has no storage URL: its index
+        // comes from indexUrl over HTTP, whatever the source.
+        const DownloadSource source =
+            r.indexUrls.empty() ? DownloadSource::Http : registry.downloadSource();
+
+        // Like a package download: keep the storage url
+        // and the http url as a fallback.
+        // If source is http only, the storage node is not asked.
+        std::string storageUrl;
+        std::string httpsUrl = r.indexUrl;
+        for (const auto& u : r.indexUrls) {
+            if (source != DownloadSource::Http && storage && storage->canHandle(u)) {
+                storageUrl = u;
+            } else if (f->canHandle(u)) {
+                httpsUrl = u;
+            }
+        }
+
+        // If source is logos only, we can remove the http fallback.
+        if (source == DownloadSource::Logos) {
+            httpsUrl.clear();
+        }
+
+        // If source is logos only and there is no storage URL, the fetch fails now.
+        if (source == DownloadSource::Logos && storageUrl.empty()) {
             {
                 std::lock_guard<std::mutex> lock(mu);
                 failedIndexRepoUrls.insert(r.url);
             }
-            if (err)
-                *err = "index fetch failed: " + r.indexUrl +
-                       (result.error.empty() ? "" : " - " + result.error);
+
+            if (err) {
+                *err = "index fetch failed: storage url is empty (download source: logos)";
+            }
+
+            return {};
+        }
+
+        // Logos Storage first, then HTTP.
+        std::string body;
+        std::string error;
+        bool fetched = false;
+        IndexSource indexSource;
+
+        if (!storageUrl.empty()) {
+            const FetchResult result = storage->get(storageUrl, body);
+            fetched = result.ok;
+            if (fetched) {
+                indexSource.source = "logos";
+            } else {
+                error = storageUrl + (result.error.empty() ? "" : " - " + result.error);
+            }
+        }
+
+        if (!fetched && !httpsUrl.empty()) {
+            indexSource.source = "http";
+            indexSource.storageError = error;
+            body.clear();
+            const FetchResult result = f->get(httpsUrl, body);
+            fetched = result.ok;
+            if (!fetched) {
+                if (!error.empty()) {
+                    error += "; ";
+                }
+
+                error += httpsUrl + (result.error.empty() ? "" : " - " + result.error);
+            }
+        }
+
+        if (!fetched) {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                failedIndexRepoUrls.insert(r.url);
+            }
+            if (err) {
+                *err = "index fetch failed: " + error;
+            }
             return {};
         }
 
         std::lock_guard<std::mutex> lock(mu);
         indexJsonByRepoUrl[r.url] = body;
+        indexSourceByRepoUrl[r.url] = indexSource;
         if (failedIndexRepoUrls.erase(r.url)) ++catalogRevision;
         return body;
     }
@@ -1475,6 +1562,7 @@ struct PackageDownloaderLib::Impl {
 
     void clearCaches() {
         indexJsonByRepoUrl.clear();
+        indexSourceByRepoUrl.clear();
         failedIndexRepoUrls.clear();
     }
 
@@ -1797,7 +1885,17 @@ static json repositoriesJson(const RepositoryRegistry& registry) {
 
 std::string PackageDownloaderLib::listRepositoriesJson() {
     impl_->ensureMetadata();
-    return repositoriesJson(impl_->registry).dump();
+    json arr = repositoriesJson(impl_->registry);
+
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    for (auto& e : arr) {
+        const auto it = impl_->indexSourceByRepoUrl.find(e["url"].get<std::string>());
+        const bool known = it != impl_->indexSourceByRepoUrl.end();
+        e["indexSource"] = known ? it->second.source : "";
+        e["indexStorageError"] = known ? it->second.storageError : "";
+    }
+
+    return arr.dump();
 }
 
 // The repositories whose indexes a full catalog build reads: enabled, with a

@@ -140,6 +140,10 @@ struct Repository {
     std::string description;
     std::string homepage;
     std::string indexUrl;
+    /// `indexUrls` from logos-repo.json: the URLs of the index, each one
+    /// `logos:<network>:<key>` or an HTTP URL. When it has no HTTP URL, the
+    /// client uses `indexUrl` as the HTTP URL.
+    std::vector<std::string> indexUrls;
     /// `trustedSigners[].did` as ADVERTISED by the repository's own
     /// logos-repo.json. ADVISORY ONLY — parsed, stored, and echoed back in
     /// listRepositoriesJson(); consulted by nothing, deliberately.
@@ -321,7 +325,12 @@ public:
     /// `{ url, sourceOwner, sourceRepo, sourceHost, enabled, isDefault,
     ///    name, displayName, description, homepage, indexUrl,
     ///    trustedSignerDids[], resolveError, includesUrl, includes[],
-    ///    includeWarnings[] }`.
+    ///    includeWarnings[], indexSource, indexStorageError }`.
+    ///
+    /// `indexSource` says where the repository's index came from: "logos"
+    /// (Logos Storage), "http", or "" when it was not fetched yet or the
+    /// fetch failed. `indexStorageError` is the Logos Storage error when the
+    /// index came from http after Logos Storage failed, otherwise "".
     ///
     /// `includes[]` lists the catalogs this one draws from AS RESOLVED, each
     /// `{ url, viaUrl, depth, name, displayName, indexUrl, allPackages,
