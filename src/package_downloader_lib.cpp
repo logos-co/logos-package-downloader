@@ -1451,7 +1451,7 @@ struct PackageDownloaderLib::Impl {
             httpsUrl.clear();
         }
 
-        // If source is logos only, we can return early.
+        // If source is logos only and there is no storage URL, the fetch fails now.
         if (source == DownloadSource::Logos && storageUrl.empty()) {
             {
                 std::lock_guard<std::mutex> lock(mu);
