@@ -1377,6 +1377,8 @@ struct PackageDownloaderLib::Impl {
         std::string storageError;   // the Logos Storage error when http served the index
     };
     std::unordered_map<std::string, IndexSource> indexSourceByRepoUrl;
+    // The download source of the cached indexes: when it changes, the next fetch empties the cache.
+    DownloadSource indexCacheSource = DownloadSource::Any;
     // Repos whose index fetch last failed: reading one later changes the catalog.
     std::unordered_set<std::string> failedIndexRepoUrls;
     std::atomic<uint64_t> catalogRevision{0};
@@ -1415,9 +1417,16 @@ struct PackageDownloaderLib::Impl {
             return {};
         }
 
+        const DownloadSource downloadSource = registry.downloadSource();
+
         std::shared_ptr<Fetcher> f;
         {
             std::lock_guard<std::mutex> lock(mu);
+            if (downloadSource != indexCacheSource) {
+                clearCaches();
+                indexCacheSource = downloadSource;
+            }
+
             auto it = indexJsonByRepoUrl.find(r.url);
             if (it != indexJsonByRepoUrl.end()) return it->second;
             f = fetcher;
@@ -1431,7 +1440,7 @@ struct PackageDownloaderLib::Impl {
         // A repository without indexUrls has no storage URL: its index
         // comes from indexUrl over HTTP, whatever the source.
         const DownloadSource source =
-            r.indexUrls.empty() ? DownloadSource::Http : registry.downloadSource();
+            r.indexUrls.empty() ? DownloadSource::Http : downloadSource;
 
         // Like a package download: keep the storage url
         // and the http url as a fallback.

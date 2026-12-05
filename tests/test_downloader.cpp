@@ -4228,3 +4228,16 @@ TEST(IndexUrls, ListRepositoriesSaysWhyTheIndexFellBackToHttp) {
     EXPECT_EQ(repo["indexSource"], "http");
     EXPECT_EQ(repo["indexStorageError"], "logos:testnet:K - no name record");
 }
+
+TEST(IndexUrls, ANewDownloadSourceFetchesTheIndexAgain) {
+    auto storage = std::make_shared<IndexStorageFetcher>();
+    storage->index = indexBody("storage_module");
+    lgpd::PackageDownloaderLib lib;
+    setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
+    ASSERT_TRUE(catalogHas(lib, "storage_module"));
+
+    lib.registry().setDownloadSource(lgpd::DownloadSource::Http);
+
+    EXPECT_TRUE(catalogHas(lib, "http_module"));
+    EXPECT_EQ(repoByUrl(lib, lgpd::kDefaultRepositoryUrl)["indexSource"], "http");
+}
