@@ -1377,7 +1377,8 @@ struct PackageDownloaderLib::Impl {
         std::string storageError;   // the Logos Storage error when http served the index
     };
     std::unordered_map<std::string, IndexSource> indexSourceByRepoUrl;
-    // The download source of the cached indexes: when it changes, the next fetch empties the cache.
+    // The download source used to fetch the cached indexes.
+    // fetchIndex empties the cache when the source changes.
     DownloadSource indexCacheSource = DownloadSource::Any;
     // Repos whose index fetch last failed: reading one later changes the catalog.
     std::unordered_set<std::string> failedIndexRepoUrls;
