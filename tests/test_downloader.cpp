@@ -4178,7 +4178,7 @@ TEST(IndexUrls, LogosWithoutAStorageUrlFails) {
     setUpIndexLib(lib, nullptr, lgpd::DownloadSource::Logos);
 
     const std::string errs = lib.refreshCatalogs();
-    EXPECT_NE(errs.find("storage url is empty"), std::string::npos) << errs;
+    EXPECT_NE(errs.find("the storage node cannot fetch the index"), std::string::npos) << errs;
     EXPECT_FALSE(catalogHas(lib, "http_module"));
 }
 
@@ -4227,6 +4227,18 @@ TEST(IndexUrls, ListRepositoriesSaysWhyTheIndexFellBackToHttp) {
     const json repo = repoByUrl(lib, lgpd::kDefaultRepositoryUrl);
     EXPECT_EQ(repo["indexSource"], "http");
     EXPECT_EQ(repo["indexStorageError"], "logos:testnet:K - no name record");
+}
+
+TEST(IndexUrls, ListRepositoriesSaysWhyTheStorageNodeWasSkipped) {
+    lgpd::PackageDownloaderLib lib;
+    setUpIndexLib(lib, nullptr, lgpd::DownloadSource::Any);
+
+    EXPECT_EQ(lib.refreshCatalogs(), "");
+    const json repo = repoByUrl(lib, lgpd::kDefaultRepositoryUrl);
+    EXPECT_EQ(repo["indexSource"], "http");
+    EXPECT_EQ(repo["indexStorageError"],
+              "the storage node cannot fetch the index: it is not running, or runs on "
+              "another network");
 }
 
 TEST(IndexUrls, ANewDownloadSourceFetchesTheIndexAgain) {

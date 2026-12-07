@@ -1448,12 +1448,23 @@ struct PackageDownloaderLib::Impl {
         // If source is http only, the storage node is not asked.
         std::string storageUrl;
         std::string httpsUrl = r.indexUrl;
+        bool unhandledUrl = false;
         for (const auto& u : r.indexUrls) {
             if (source != DownloadSource::Http && storage && storage->canHandle(u)) {
                 storageUrl = u;
             } else if (f->canHandle(u)) {
                 httpsUrl = u;
+            } else {
+                unhandledUrl = true;
             }
+        }
+
+        // Like a package download: when the storage node cannot fetch the
+        // index, say why.
+        std::string storageSkipped;
+        if (source != DownloadSource::Http && storageUrl.empty() && unhandledUrl) {
+            storageSkipped = "the storage node cannot fetch the index: it is not "
+                             "running, or runs on another network";
         }
 
         // If source is logos only, we can remove the http fallback.
@@ -1469,7 +1480,10 @@ struct PackageDownloaderLib::Impl {
             }
 
             if (err) {
-                *err = "index fetch failed: storage url is empty (download source: logos)";
+                *err = storageSkipped.empty()
+                    ? "index fetch failed: storage url is empty (download source: logos)"
+                    : "index fetch failed: " + storageSkipped
+                          + " (download source: logos, so HTTP is not tried)";
             }
 
             return {};
@@ -1477,7 +1491,7 @@ struct PackageDownloaderLib::Impl {
 
         // Logos Storage first, then HTTP.
         std::string body;
-        std::string error;
+        std::string error = storageSkipped;
         bool fetched = false;
         IndexSource indexSource;
 
