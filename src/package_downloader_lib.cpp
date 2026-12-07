@@ -1446,11 +1446,16 @@ struct PackageDownloaderLib::Impl {
         // Like a package download: keep the storage url
         // and the http url as a fallback.
         // If source is http only, the storage node is not asked.
+        // The storage url is checked against the network only: canHandle
+        // waits for the node to start, and get does it within its own timeout.
+        const std::string storagePrefix =
+            storage && !storage->network().empty() ? "logos:" + storage->network() + ":" : "";
         std::string storageUrl;
         std::string httpsUrl = r.indexUrl;
         bool unhandledUrl = false;
         for (const auto& u : r.indexUrls) {
-            if (source != DownloadSource::Http && storage && storage->canHandle(u)) {
+            if (source != DownloadSource::Http && !storagePrefix.empty()
+                && u.rfind(storagePrefix, 0) == 0) {
                 storageUrl = u;
             } else if (f->canHandle(u)) {
                 httpsUrl = u;
@@ -1463,8 +1468,8 @@ struct PackageDownloaderLib::Impl {
         // index, say why.
         std::string storageSkipped;
         if (source != DownloadSource::Http && storageUrl.empty() && unhandledUrl) {
-            storageSkipped = "the storage node cannot fetch the index: it is not "
-                             "running, or runs on another network";
+            storageSkipped = "the storage node cannot fetch the index: there is no "
+                             "storage node, or it runs on another network";
         }
 
         // If source is logos only, we can remove the http fallback.

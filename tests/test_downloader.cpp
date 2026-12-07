@@ -4156,6 +4156,19 @@ TEST(IndexUrls, AnyPrefersLogosStorage) {
     EXPECT_EQ(std::count(http->gets.begin(), http->gets.end(), kIndexHttp), 0);
 }
 
+// canHandle waits for the node to start: an index fetch checks the network
+// only, and the storage fetcher starts the node within its own timeout.
+TEST(IndexUrls, TheStorageUrlIsPickedByItsNetworkWithoutCanHandle) {
+    auto storage = std::make_shared<IndexStorageFetcher>();
+    storage->index = indexBody("storage_module");
+    lgpd::PackageDownloaderLib lib;
+    setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
+
+    EXPECT_EQ(lib.refreshCatalogs(), "");
+    EXPECT_TRUE(catalogHas(lib, "storage_module"));
+    EXPECT_EQ(storage->canHandles, 0);
+}
+
 TEST(IndexUrls, AnyFallsBackToHttpWhenTheNameDoesNotResolve) {
     auto storage = std::make_shared<IndexStorageFetcher>();
     lgpd::PackageDownloaderLib lib;
@@ -4241,8 +4254,8 @@ TEST(IndexUrls, ListRepositoriesSaysWhyTheStorageNodeWasSkipped) {
     const json repo = repoByUrl(lib, lgpd::kDefaultRepositoryUrl);
     EXPECT_EQ(repo.value("indexSource", ""), "http");
     EXPECT_EQ(repo.value("indexStorageError", ""),
-              "the storage node cannot fetch the index: it is not running, or runs on "
-              "another network");
+              "the storage node cannot fetch the index: there is no storage node, or it "
+              "runs on another network");
 }
 
 TEST(IndexUrls, ANewDownloadSourceFetchesTheIndexAgain) {
