@@ -101,7 +101,8 @@ User repositories are persisted to a JSON config file with a stable schema:
   "repositories": [ { "url": "...", "enabled": true }, ... ] }
 ```
 
-`downloadSource` (default `"any"`) picks the transports a download may use:
+`downloadSource` (default `"any"`) picks the transports that a download or an
+index fetch may use:
 `"any"` tries Logos Storage first and falls back to HTTP, `"logos"` uses Logos
 Storage only, `"http"` uses HTTP only. The catalog marks every version the
 setting cannot serve as not available (`sourceAvailable: false`, with a
@@ -297,7 +298,7 @@ A download is **pinned and verified** — never a blind fetch. The flow:
 
 ### Index → file binding
 
-The index comes from one host; the `.lgx` blob comes from wherever its `url`
+The index comes from one source; the `.lgx` blob comes from wherever its `url`
 points — often a different host. Nothing in transit stops a **swapped file** (a
 downgrade attack, or a different-but-also-signed sibling package). Verification
 binds the two together along four facets:

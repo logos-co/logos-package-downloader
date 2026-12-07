@@ -11,16 +11,16 @@ source, and it falls back from Logos Storage to HTTP.
 - In a `logos:` URL, the key is a dataset CID or a name key.
 - A name key is resolved to a dataset CID first. The client then downloads
   this CID.
-- `indexUrl` stays in `logos-repo.json`, and it is still required. Older
+- `indexUrl` stays in `logos-repo.json`. It is still required. Older
   clients read only `indexUrl`.
-- When `indexUrls` is not a list, the client ignores it.
+- When `indexUrls` isn't a list, the client ignores it.
 
 ## Download source
 
 - The storage URL is the `logos:` entry of `indexUrls` on the storage node's
   network.
-- The HTTP URL is the HTTP entry of `indexUrls`. When `indexUrls` has none,
-  it is `indexUrl`.
+- The HTTP URL is the HTTP entry of `indexUrls`. When `indexUrls` doesn't
+  have one, it is `indexUrl`.
 
 | Download source | URLs tried |
 |-----------------|------------|
@@ -33,8 +33,12 @@ whatever the download source.
 
 ## Failures
 
-- A name that doesn't resolve fails: no peer replied, or the name has no
-  record. With `any`, the client then tries the HTTP URL.
+- A name that doesn't resolve fails: a peer didn't reply, or the name doesn't
+  have a record. With `any`, the client then tries the HTTP URL.
+- When the storage node isn't running, or runs on another network, the
+  client can't use the storage URL. With `logos`, the index fetch fails with
+  this reason. With `any`, the client uses the HTTP URL, and
+  `indexStorageError` keeps this reason.
 - When every URL tried fails, the index fetch fails. The error gives each
   URL that failed, with the reason.
 - With `logos`, when there is no storage URL, the index fetch fails.

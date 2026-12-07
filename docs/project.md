@@ -168,7 +168,7 @@ Logos module wrapper and existing CLI code use that name).
 | `void setFetcher(std::shared_ptr<lgpd::Fetcher>)` | Inject a custom `Fetcher` (default libcurl `HttpsFetcher`); clears caches and forces metadata re-resolution. |
 | `void setStorageFetcher(std::shared_ptr<lgpd::Fetcher>)` | Set the Logos Storage fetcher. It is tried before https, on `logos:<network>:<CID>` URLs. |
 | `RepositoryRegistry& registry()` / `const RepositoryRegistry& registry() const` | Access the underlying registry (mutable / const). |
-| `std::string listRepositoriesJson()` | JSON array: `[{url, enabled, isDefault, name, displayName, description, homepage, indexUrl, trustedSignerDids[], resolveError}]`. |
+| `std::string listRepositoriesJson()` | JSON array: `[{url, enabled, isDefault, name, displayName, description, homepage, indexUrl, trustedSignerDids[], resolveError, indexSource, indexStorageError}]`. `indexSource` is `logos` or `http`. When the index came from HTTP, `indexStorageError` is the error that Logos Storage returned. |
 | `std::string getCatalogJson()` | Merged catalog JSON across enabled repos: `[{repositoryUrl, repositoryName, repositoryDisplayName, name, description, type, category, author, icon, versions:[...]}]`; `versions[]` newest-first by SemVer, `releasedAt` breaks ties. |
 | `std::string getCatalogForRepoJson(const std::string& urlOrName)` | Same synthesised shape scoped to one repo (by URL or canonical name). Returns `"[]"` if the repo is not found. |
 | `std::string refreshCatalogs()` | Clear caches and force re-fetch of every enabled repo's metadata + `index.json`. Empty string on success, else an error summary. |
@@ -202,7 +202,7 @@ explicit RepositoryRegistry(std::string configPath);  // persisted
 | `std::string removeRepository(const std::string& url)` | Remove any repo from `list()`. For the default URL, sets `defaultRemoved=true` — the row is omitted entirely; user re-adds by pasting the URL. Persists on success. |
 | `std::string setEnabled(const std::string& url, bool enabled)` | Enable/disable any repo. Toggling the default sets the `defaultDisabled` config flag. |
 | `std::string refresh()` | Re-fetch `logos-repo.json` for every repo. Best-effort: per-entry failures land in `resolveError`, never abort. |
-| `DownloadSource downloadSource() const` / `std::string setDownloadSource(DownloadSource)` | The transports downloads may use: `Any`, `Logos` (Logos Storage only) or `Http` (HTTP only). Persisted as `downloadSource` when the registry has a config file; `downloadSourceName` / `parseDownloadSource` convert to and from `"any"`, `"logos"`, `"http"`. |
+| `DownloadSource downloadSource() const` / `std::string setDownloadSource(DownloadSource)` | The transports that downloads and index fetches may use: `Any`, `Logos` (Logos Storage only) or `Http` (HTTP only). Persisted as `downloadSource` when the registry has a config file; `downloadSourceName` / `parseDownloadSource` convert to and from `"any"`, `"logos"`, `"http"`. |
 | `std::optional<Repository> findByUrlOrName(const std::string& s) const` | Look up by URL or canonical name. |
 | `bool isPersistent() const` | True if constructed with a config-file path. |
 | `std::string configPath() const` | The backing config path, or empty when in-memory. |

@@ -20,7 +20,7 @@ struct FetchResult {
     std::string error;
 };
 
-/// The transports a download may use. A client setting, persisted with the
+/// The transports that a download or an index fetch may use. A client setting, persisted with the
 /// repositories.
 enum class DownloadSource {
     Any,    ///< Logos Storage first, then HTTP.
@@ -61,13 +61,13 @@ class Fetcher {
 public:
     virtual ~Fetcher() = default;
 
-    /// Whether this fetcher can download `url` with getToFile.
+    /// Whether this fetcher can fetch `url`, with get or getToFile.
     virtual bool canHandle(const std::string& url) const = 0;
 
     /// The Logos Storage network this fetcher serves; empty when it serves none.
     virtual std::string network() const { return {}; }
 
-    /// HTTP GET. Succeeds on 2xx with the response body in `out`.
+    /// Fetches `url` into `out`. Over HTTP, succeeds on 2xx with the response body.
     /// May be called concurrently from several threads.
     virtual FetchResult get(const std::string& url, std::string& out) = 0;
 
@@ -247,7 +247,7 @@ public:
     void setFollowIncludes(bool follow);
     bool followIncludes() const;
 
-    /// The transports downloads may use. Default Any.
+    /// The transports that downloads and index fetches may use. Default Any.
     DownloadSource downloadSource() const;
 
     /// Sets the download source and persists it when the registry has a
