@@ -3950,8 +3950,9 @@ std::string indexBody(const char* package) {
 
 // The default repository, with `indexUrls` = [logos, https] unless `withIndexUrls`
 // is false. Both URLs and `indexUrl` serve their own package.
-void setUpIndexLib(lgpd::PackageDownloaderLib& lib, std::shared_ptr<IndexStorageFetcher> storage,
-                   lgpd::DownloadSource source, bool withIndexUrls = true) {
+std::shared_ptr<MockFetcher> setUpIndexLib(lgpd::PackageDownloaderLib& lib,
+                                           std::shared_ptr<IndexStorageFetcher> storage,
+                                           lgpd::DownloadSource source, bool withIndexUrls = true) {
     auto http = std::make_shared<MockFetcher>();
     json repo = {{"schemaVersion", 1}, {"name", "test"}, {"displayName", "Test"},
                  {"indexUrl", kIndexUrl}, {"trustedSigners", json::array()}};
@@ -3966,6 +3967,7 @@ void setUpIndexLib(lgpd::PackageDownloaderLib& lib, std::shared_ptr<IndexStorage
     lib.setFetcher(http);
     lib.setStorageFetcher(storage);
     lib.registry().setDownloadSource(source);
+    return http;
 }
 
 bool catalogHas(lgpd::PackageDownloaderLib& lib, const char* package) {
@@ -4146,11 +4148,12 @@ TEST(IndexUrls, AnyPrefersLogosStorage) {
     auto storage = std::make_shared<IndexStorageFetcher>();
     storage->index = indexBody("storage_module");
     lgpd::PackageDownloaderLib lib;
-    setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
+    auto http = setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
 
     EXPECT_EQ(lib.refreshCatalogs(), "");
     EXPECT_TRUE(catalogHas(lib, "storage_module"));
     EXPECT_FALSE(catalogHas(lib, "http_module"));
+    EXPECT_EQ(std::count(http->gets.begin(), http->gets.end(), kIndexHttp), 0);
 }
 
 TEST(IndexUrls, AnyFallsBackToHttpWhenTheNameDoesNotResolve) {
@@ -4203,6 +4206,7 @@ TEST(IndexUrls, WithoutIndexUrlsTheIndexComesFromIndexUrl) {
 
         EXPECT_EQ(lib.refreshCatalogs(), "") << lgpd::downloadSourceName(source);
         EXPECT_TRUE(catalogHas(lib, "index_url_module")) << lgpd::downloadSourceName(source);
+        EXPECT_EQ(storage->gets, 0) << lgpd::downloadSourceName(source);
     }
 }
 
