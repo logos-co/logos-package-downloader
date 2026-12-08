@@ -35,7 +35,7 @@ whatever the download source.
 
 - A name that doesn't resolve fails: a peer didn't reply, or the name doesn't
   have a record. With `any`, the client then tries the HTTP URL.
-- When there is no storage node, or it runs on another network, the
+- When the storage node isn't running, or runs on another network, the
   client can't use the storage URL. With `logos`, the index fetch fails with
   this reason. With `any`, the client uses the HTTP URL, and
   `indexStorageError` keeps this reason.
