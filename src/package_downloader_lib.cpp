@@ -1503,15 +1503,12 @@ struct PackageDownloaderLib::Impl {
         const DownloadSource source =
             r.indexUrls.empty() ? DownloadSource::Http : downloadSource;
 
-        // Under "any" only a running node serves the index, so a catalog read
-        // never starts it; under "logos" it may (canHandleIndex).
-        const bool mayStart = source == DownloadSource::Logos;
         std::string storageUrl;
         std::string httpsUrl = r.indexUrl;
         bool unhandledUrl = false;
         for (const auto& u : r.indexUrls) {
             if (source != DownloadSource::Http && storage
-                && storage->canHandleIndex(u, mayStart)) {
+                && storage->canHandleIndex(u)) {
                 storageUrl = u;
             } else if (f.canHandle(u)) {
                 httpsUrl = u;

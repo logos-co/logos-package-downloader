@@ -3921,9 +3921,9 @@ public:
     std::string index;
     int gets = 0;
     mutable int canHandles = 0;
-    // The node: off until a check that may start it does.
+    // The node: off until canHandleIndex starts it.
     mutable bool running = true;
-    mutable std::vector<bool> indexChecks;  // mayStart of each canHandleIndex
+    mutable int indexChecks = 0;
     // When set, get() waits for it: a fetch that stays in flight.
     std::shared_future<void> hold;
     std::promise<void> entered;
@@ -3935,11 +3935,11 @@ public:
         return url.rfind("logos:testnet:", 0) == 0;
     }
 
-    bool canHandleIndex(const std::string& url, bool mayStart) const override {
-        indexChecks.push_back(mayStart);
+    bool canHandleIndex(const std::string& url) const override {
+        ++indexChecks;
         if (url.rfind("logos:testnet:", 0) != 0) return false;
-        if (!running && mayStart) running = true;
-        return running;
+        running = true;
+        return true;
     }
 
     std::string network() const override { return "testnet"; }
@@ -4281,32 +4281,20 @@ TEST(IndexUrls, ANewDownloadSourceFetchesTheIndexAgain) {
     EXPECT_EQ(repoByUrl(lib, lgpd::kDefaultRepositoryUrl)["indexSource"], "http");
 }
 
-TEST(IndexUrls, AnyUsesOnlyARunningNode) {
-    auto storage = std::make_shared<IndexStorageFetcher>();
-    storage->index = indexBody("storage_module");
-    storage->running = false;
-    lgpd::PackageDownloaderLib lib;
-    setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
+// Like a package download, an index read starts the node it needs.
+TEST(IndexUrls, AnIndexReadStartsTheNode) {
+    for (auto source : {lgpd::DownloadSource::Any, lgpd::DownloadSource::Logos}) {
+        auto storage = std::make_shared<IndexStorageFetcher>();
+        storage->index = indexBody("storage_module");
+        storage->running = false;
+        lgpd::PackageDownloaderLib lib;
+        setUpIndexLib(lib, storage, source);
 
-    EXPECT_EQ(lib.refreshCatalogs(), "");
-    EXPECT_TRUE(catalogHas(lib, "http_module"));
-    EXPECT_EQ(storage->gets, 0);
-    EXPECT_FALSE(storage->running) << "a catalog read under any started the node";
-    ASSERT_FALSE(storage->indexChecks.empty());
-    EXPECT_FALSE(storage->indexChecks.front());
-}
-
-TEST(IndexUrls, LogosMayStartTheNode) {
-    auto storage = std::make_shared<IndexStorageFetcher>();
-    storage->index = indexBody("storage_module");
-    storage->running = false;
-    lgpd::PackageDownloaderLib lib;
-    setUpIndexLib(lib, storage, lgpd::DownloadSource::Logos);
-
-    EXPECT_EQ(lib.refreshCatalogs(), "");
-    EXPECT_TRUE(catalogHas(lib, "storage_module"));
-    ASSERT_FALSE(storage->indexChecks.empty());
-    EXPECT_TRUE(storage->indexChecks.front());
+        EXPECT_EQ(lib.refreshCatalogs(), "") << lgpd::downloadSourceName(source);
+        EXPECT_TRUE(catalogHas(lib, "storage_module")) << lgpd::downloadSourceName(source);
+        EXPECT_TRUE(storage->running) << lgpd::downloadSourceName(source);
+        EXPECT_EQ(storage->canHandles, 0) << "the index used the download's start wait";
+    }
 }
 
 // Two readers at once would collide on one name resolve over Logos Storage.

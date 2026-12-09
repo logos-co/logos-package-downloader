@@ -31,9 +31,8 @@ source, and it falls back from Logos Storage to HTTP.
 A repository without `indexUrls` gets its index from `indexUrl` over HTTP,
 whatever the download source.
 
-- With `any`, the storage URL is used only when the storage node is already
-  running: a catalog read never starts it. With `logos`, a catalog read may
-  start it.
+- Like a package download, a catalog read starts the storage node when it
+  isn't running, with a shorter wait (`Fetcher::canHandleIndex`).
 - Icons stay on HTTP whatever the source: `icon.path` is resolved against
   `indexUrl`.
 - Reads of one repository's index that overlap share a single fetch. A
