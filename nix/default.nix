@@ -1,6 +1,24 @@
 # Common build configuration shared across all packages
 { pkgs, logosPackageLib }:
 
+let
+  # Windows: Schannel, not OpenSSL. OpenSSL sees only roots already in the
+  # store; Schannel lets Windows fetch a missing one (curl error 60, #61).
+  # HTTP/3 and SCP would pull OpenSSL back in; the downloader uses neither.
+  curl =
+    if pkgs.stdenv.hostPlatform.isWindows then
+      (pkgs.curl.override {
+        opensslSupport = false;
+        http3Support = false;
+        scpSupport = false;
+      }).overrideAttrs (old: {
+        # nixpkgs adds --without-ssl when no TLS library it knows is enabled.
+        configureFlags =
+          pkgs.lib.remove "--without-ssl" old.configureFlags ++ [ "--with-schannel" ];
+      })
+    else
+      pkgs.curl;
+in
 {
   pname = "logos-package-downloader";
   # VERSION is only present on release branches; dev branches use a placeholder.
@@ -16,7 +34,7 @@
 
   buildInputs = [
     pkgs.nlohmann_json
-    pkgs.curl
+    curl
     pkgs.zstd
     # lgx C library — the downloader loads a fetched .lgx and compares
     # its manifest + signer against the catalog entry post-download.
