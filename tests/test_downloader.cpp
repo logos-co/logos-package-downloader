@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <functional>
 #include <cstdint>
+#include <future>
 #include <thread>
 #include <cstdlib>
 #include <stdexcept>
@@ -3920,16 +3921,38 @@ public:
     std::string index;
     int gets = 0;
     mutable int canHandles = 0;
+    // The node: off until a check that may start it does.
+    mutable bool running = true;
+    mutable std::vector<bool> indexChecks;  // mayStart of each canHandleIndex
+    // When set, get() waits for it: a fetch that stays in flight.
+    std::shared_future<void> hold;
+    std::promise<void> entered;
+    bool enteredSet = false;
+    std::mutex mu;
 
     bool canHandle(const std::string& url) const override {
         ++canHandles;
         return url.rfind("logos:testnet:", 0) == 0;
     }
 
+    bool canHandleIndex(const std::string& url, bool mayStart) const override {
+        indexChecks.push_back(mayStart);
+        if (url.rfind("logos:testnet:", 0) != 0) return false;
+        if (!running && mayStart) running = true;
+        return running;
+    }
+
     std::string network() const override { return "testnet"; }
 
     lgpd::FetchResult get(const std::string&, std::string& out) override {
-        ++gets;
+        std::shared_future<void> wait;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            ++gets;
+            wait = hold;
+            if (!enteredSet) { enteredSet = true; entered.set_value(); }
+        }
+        if (wait.valid()) wait.wait();
         if (index.empty()) {
             return {false, "no name record"};
         }
@@ -4256,4 +4279,83 @@ TEST(IndexUrls, ANewDownloadSourceFetchesTheIndexAgain) {
 
     EXPECT_TRUE(catalogHas(lib, "http_module"));
     EXPECT_EQ(repoByUrl(lib, lgpd::kDefaultRepositoryUrl)["indexSource"], "http");
+}
+
+TEST(IndexUrls, AnyUsesOnlyARunningNode) {
+    auto storage = std::make_shared<IndexStorageFetcher>();
+    storage->index = indexBody("storage_module");
+    storage->running = false;
+    lgpd::PackageDownloaderLib lib;
+    setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
+
+    EXPECT_EQ(lib.refreshCatalogs(), "");
+    EXPECT_TRUE(catalogHas(lib, "http_module"));
+    EXPECT_EQ(storage->gets, 0);
+    EXPECT_FALSE(storage->running) << "a catalog read under any started the node";
+    ASSERT_FALSE(storage->indexChecks.empty());
+    EXPECT_FALSE(storage->indexChecks.front());
+}
+
+TEST(IndexUrls, LogosMayStartTheNode) {
+    auto storage = std::make_shared<IndexStorageFetcher>();
+    storage->index = indexBody("storage_module");
+    storage->running = false;
+    lgpd::PackageDownloaderLib lib;
+    setUpIndexLib(lib, storage, lgpd::DownloadSource::Logos);
+
+    EXPECT_EQ(lib.refreshCatalogs(), "");
+    EXPECT_TRUE(catalogHas(lib, "storage_module"));
+    ASSERT_FALSE(storage->indexChecks.empty());
+    EXPECT_TRUE(storage->indexChecks.front());
+}
+
+// Two readers at once would collide on one name resolve over Logos Storage.
+TEST(IndexUrls, OverlappingReadsShareOneFetch) {
+    auto storage = std::make_shared<IndexStorageFetcher>();
+    storage->index = indexBody("storage_module");
+    std::promise<void> release;
+    storage->hold = release.get_future().share();
+    auto entered = storage->entered.get_future();
+    lgpd::PackageDownloaderLib lib;
+    setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
+    lib.listRepositoriesJson();  // resolve the metadata before the race
+
+    std::string first, second;
+    std::thread a([&] { first = lib.getCatalogJson(); });
+    ASSERT_EQ(entered.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    std::thread b([&] { second = lib.getCatalogJson(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    release.set_value();
+    a.join();
+    b.join();
+
+    EXPECT_EQ(storage->gets, 1);
+    EXPECT_NE(first.find("storage_module"), std::string::npos);
+    EXPECT_NE(second.find("storage_module"), std::string::npos);
+}
+
+// A fetch that started under the old source serves its caller, not the cache.
+TEST(IndexUrls, ASourceChangeDuringAFetchIsNotCachedAsTheNewOne) {
+    auto storage = std::make_shared<IndexStorageFetcher>();
+    storage->index = indexBody("storage_module");
+    std::promise<void> release;
+    storage->hold = release.get_future().share();
+    auto entered = storage->entered.get_future();
+    lgpd::PackageDownloaderLib lib;
+    setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
+    lib.listRepositoriesJson();  // resolve the metadata before the race
+
+    std::string old;
+    std::thread a([&] { old = lib.getCatalogJson(); });
+    ASSERT_EQ(entered.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const uint64_t revision = lib.catalogRevision();
+    lib.registry().setDownloadSource(lgpd::DownloadSource::Http);
+    EXPECT_TRUE(catalogHas(lib, "http_module"));
+    EXPECT_GT(lib.catalogRevision(), revision);
+    release.set_value();
+    a.join();
+
+    EXPECT_NE(old.find("storage_module"), std::string::npos);
+    EXPECT_TRUE(catalogHas(lib, "http_module"));
+    EXPECT_FALSE(catalogHas(lib, "storage_module"));
 }

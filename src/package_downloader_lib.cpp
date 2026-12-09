@@ -30,7 +30,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -1376,6 +1378,14 @@ struct PackageDownloaderLib::Impl {
     DownloadSource indexCacheSource = DownloadSource::Any;
     // Repos whose index fetch last failed: reading one later changes the catalog.
     std::unordered_set<std::string> failedIndexRepoUrls;
+    // An index fetch in progress, by repository URL, shared by its readers.
+    struct IndexFetch {
+        std::string body;
+        std::string err;
+    };
+    std::unordered_map<std::string, std::shared_future<IndexFetch>> indexFetchesInFlight;
+    // Bumped by clearCaches(): a fetch started before it isn't cached.
+    uint64_t indexGeneration = 0;
     std::atomic<uint64_t> catalogRevision{0};
     // True once registry.refresh() has resolved every repo's
     // logos-repo.json this process. Guards ensureMetadata so a catalog
@@ -1406,6 +1416,9 @@ struct PackageDownloaderLib::Impl {
     // `err` receives the transport's reason when the index cannot be read.
     // Without it an unreachable catalog is indistinguishable from one that
     // simply does not carry the package.
+    //
+    // Concurrent reads of one repository share a single fetch: two over Logos
+    // Storage would otherwise collide on the same name resolve or CID.
     std::string fetchIndex(const Repository& r, std::string* err = nullptr) {
         if (r.indexUrl.empty()) {
             if (err) *err = "repository metadata declares no indexUrl";
@@ -1415,38 +1428,92 @@ struct PackageDownloaderLib::Impl {
         const DownloadSource downloadSource = registry.downloadSource();
 
         std::shared_ptr<Fetcher> f;
+        std::shared_ptr<Fetcher> storage;
+        std::shared_ptr<std::promise<IndexFetch>> owned;
+        std::shared_future<IndexFetch> shared;
+        uint64_t generation = 0;
         {
             std::lock_guard<std::mutex> lock(mu);
             if (downloadSource != indexCacheSource) {
                 clearCaches();
                 indexCacheSource = downloadSource;
+                ++catalogRevision;
             }
 
             auto it = indexJsonByRepoUrl.find(r.url);
             if (it != indexJsonByRepoUrl.end()) return it->second;
+
+            auto running = indexFetchesInFlight.find(r.url);
+            if (running != indexFetchesInFlight.end()) {
+                shared = running->second;
+            } else {
+                owned = std::make_shared<std::promise<IndexFetch>>();
+                shared = owned->get_future().share();
+                indexFetchesInFlight.emplace(r.url, shared);
+                generation = indexGeneration;
+            }
             f = fetcher;
-        }
-        std::shared_ptr<Fetcher> storage;
-        {
-            std::lock_guard<std::mutex> lock(mu);
             storage = storageFetcher;
         }
 
+        if (!owned) {
+            const IndexFetch done = shared.get();
+            if (err) *err = done.err;
+            return done.body;
+        }
+
+        IndexFetch done;
+        IndexSource indexSource;
+        bool fetched = false;
+        try {
+            fetched = fetchIndexFrom(r, downloadSource, *f, storage.get(), done, indexSource);
+        } catch (const std::exception& e) {
+            done = {{}, std::string("index fetch failed: ") + e.what()};
+        } catch (...) {
+            done = {{}, "index fetch failed"};
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            // A source change or a refresh while this ran: the result is the
+            // old one's, so it is handed to its callers and not cached.
+            if (generation == indexGeneration) {
+                indexFetchesInFlight.erase(r.url);
+                if (fetched) {
+                    indexJsonByRepoUrl[r.url] = done.body;
+                    indexSourceByRepoUrl[r.url] = indexSource;
+                    if (failedIndexRepoUrls.erase(r.url)) ++catalogRevision;
+                } else {
+                    failedIndexRepoUrls.insert(r.url);
+                }
+            }
+        }
+        owned->set_value(done);
+
+        if (err) *err = done.err;
+        return done.body;
+    }
+
+    // One fetch of `r`'s index, Logos Storage first when `downloadSource`
+    // allows it, then HTTP. Fills `out` (body or error) and `indexSource`.
+    static bool fetchIndexFrom(const Repository& r, DownloadSource downloadSource, Fetcher& f,
+                               Fetcher* storage, IndexFetch& out, IndexSource& indexSource) {
         // A repository without indexUrls has no storage URL: its index
         // comes from indexUrl over HTTP, whatever the source.
         const DownloadSource source =
             r.indexUrls.empty() ? DownloadSource::Http : downloadSource;
 
-        // Like a package download: keep the storage url
-        // and the http url as a fallback.
-        // If source is http only, the storage node is not asked.
+        // Under "any" only a running node serves the index, so a catalog read
+        // never starts it; under "logos" it may (canHandleIndex).
+        const bool mayStart = source == DownloadSource::Logos;
         std::string storageUrl;
         std::string httpsUrl = r.indexUrl;
         bool unhandledUrl = false;
         for (const auto& u : r.indexUrls) {
-            if (source != DownloadSource::Http && storage && storage->canHandle(u)) {
+            if (source != DownloadSource::Http && storage
+                && storage->canHandleIndex(u, mayStart)) {
                 storageUrl = u;
-            } else if (f->canHandle(u)) {
+            } else if (f.canHandle(u)) {
                 httpsUrl = u;
             } else {
                 unhandledUrl = true;
@@ -1468,26 +1535,17 @@ struct PackageDownloaderLib::Impl {
 
         // If source is logos only and there is no storage URL, the fetch fails now.
         if (source == DownloadSource::Logos && storageUrl.empty()) {
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                failedIndexRepoUrls.insert(r.url);
-            }
-
-            if (err) {
-                *err = storageSkipped.empty()
-                    ? "index fetch failed: storage url is empty (download source: logos)"
-                    : "index fetch failed: " + storageSkipped
-                          + " (download source: logos, so HTTP is not tried)";
-            }
-
-            return {};
+            out.err = storageSkipped.empty()
+                ? "index fetch failed: storage url is empty (download source: logos)"
+                : "index fetch failed: " + storageSkipped
+                      + " (download source: logos, so HTTP is not tried)";
+            return false;
         }
 
         // Logos Storage first, then HTTP.
         std::string body;
         std::string error = storageSkipped;
         bool fetched = false;
-        IndexSource indexSource;
 
         if (!storageUrl.empty()) {
             const FetchResult result = storage->get(storageUrl, body);
@@ -1503,7 +1561,7 @@ struct PackageDownloaderLib::Impl {
             indexSource.source = "http";
             indexSource.storageError = error;
             body.clear();
-            const FetchResult result = f->get(httpsUrl, body);
+            const FetchResult result = f.get(httpsUrl, body);
             fetched = result.ok;
             if (!fetched) {
                 if (!error.empty()) {
@@ -1515,21 +1573,11 @@ struct PackageDownloaderLib::Impl {
         }
 
         if (!fetched) {
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                failedIndexRepoUrls.insert(r.url);
-            }
-            if (err) {
-                *err = "index fetch failed: " + error;
-            }
-            return {};
+            out.err = "index fetch failed: " + error;
+            return false;
         }
-
-        std::lock_guard<std::mutex> lock(mu);
-        indexJsonByRepoUrl[r.url] = body;
-        indexSourceByRepoUrl[r.url] = indexSource;
-        if (failedIndexRepoUrls.erase(r.url)) ++catalogRevision;
-        return body;
+        out.body = std::move(body);
+        return true;
     }
 
     // One index as read for a single call: the body, or why it is missing.
@@ -1582,6 +1630,8 @@ struct PackageDownloaderLib::Impl {
         indexJsonByRepoUrl.clear();
         indexSourceByRepoUrl.clear();
         failedIndexRepoUrls.clear();
+        indexFetchesInFlight.clear();
+        ++indexGeneration;
     }
 
     // Does `source`'s include filter admit this package at all? Returns the

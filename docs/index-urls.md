@@ -31,6 +31,15 @@ source, and it falls back from Logos Storage to HTTP.
 A repository without `indexUrls` gets its index from `indexUrl` over HTTP,
 whatever the download source.
 
+- With `any`, the storage URL is used only when the storage node is already
+  running: a catalog read never starts it. With `logos`, a catalog read may
+  start it.
+- Icons stay on HTTP whatever the source: `icon.path` is resolved against
+  `indexUrl`.
+- Reads of one repository's index that overlap share a single fetch. A
+  change of download source or a refresh drops the cached indexes; a fetch
+  that was running then serves its callers but isn't cached.
+
 ## Failures
 
 - A name that doesn't resolve fails: a peer didn't reply, or the name doesn't

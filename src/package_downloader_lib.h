@@ -64,6 +64,14 @@ public:
     /// Whether this fetcher can fetch `url`, with get or getToFile.
     virtual bool canHandle(const std::string& url) const = 0;
 
+    /// Whether this fetcher can fetch the catalog index at `url` now. With
+    /// `mayStart` false it must not start anything (a Logos Storage node) to
+    /// do so; with it true it may, within a budget a catalog read can afford.
+    virtual bool canHandleIndex(const std::string& url, bool mayStart) const {
+        (void)mayStart;
+        return canHandle(url);
+    }
+
     /// The Logos Storage network this fetcher serves; empty when it serves none.
     virtual std::string network() const { return {}; }
 
