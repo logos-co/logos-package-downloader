@@ -3921,9 +3921,8 @@ public:
     std::string index;
     int gets = 0;
     mutable int canHandles = 0;
-    // The node: off until canHandleIndex starts it.
+    // The node: off until canHandle starts it.
     mutable bool running = true;
-    mutable int indexChecks = 0;
     // When set, get() waits for it: a fetch that stays in flight.
     std::shared_future<void> hold;
     std::promise<void> entered;
@@ -3932,11 +3931,6 @@ public:
 
     bool canHandle(const std::string& url) const override {
         ++canHandles;
-        return url.rfind("logos:testnet:", 0) == 0;
-    }
-
-    bool canHandleIndex(const std::string& url) const override {
-        ++indexChecks;
         if (url.rfind("logos:testnet:", 0) != 0) return false;
         running = true;
         return true;
@@ -4293,7 +4287,6 @@ TEST(IndexUrls, AnIndexReadStartsTheNode) {
         EXPECT_EQ(lib.refreshCatalogs(), "") << lgpd::downloadSourceName(source);
         EXPECT_TRUE(catalogHas(lib, "storage_module")) << lgpd::downloadSourceName(source);
         EXPECT_TRUE(storage->running) << lgpd::downloadSourceName(source);
-        EXPECT_EQ(storage->canHandles, 0) << "the index used the download's start wait";
     }
 }
 

@@ -32,7 +32,7 @@ A repository without `indexUrls` gets its index from `indexUrl` over HTTP,
 whatever the download source.
 
 - Like a package download, a catalog read starts the storage node when it
-  isn't running, with a shorter wait (`Fetcher::canHandleIndex`).
+  isn't running.
 - Icons stay on HTTP whatever the source: `icon.path` is resolved against
   `indexUrl`.
 - Reads of one repository's index that overlap share a single fetch. A

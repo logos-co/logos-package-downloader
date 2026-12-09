@@ -1508,7 +1508,7 @@ struct PackageDownloaderLib::Impl {
         bool unhandledUrl = false;
         for (const auto& u : r.indexUrls) {
             if (source != DownloadSource::Http && storage
-                && storage->canHandleIndex(u)) {
+                && storage->canHandle(u)) {
                 storageUrl = u;
             } else if (f.canHandle(u)) {
                 httpsUrl = u;
