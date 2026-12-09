@@ -185,9 +185,14 @@ user repos. Two independent persisted flags govern the default's state:
 `defaultDisabled` is a soft toggle (row stays in `list()` with `enabled=false`
 so Settings can render a toggled-off entry), and `defaultRemoved` is a hard
 delete (row omitted from `list()` entirely; user must re-add by URL). Only user
-repos are written into the `repositories` array. Mutations return a **non-empty
-error string on failure** and persist only when the registry was constructed
-with a config path.
+repos are written into the `repositories` array. `logosNames()` are the names
+read from Logos's own index (see spec.md, Configuration), saved as
+`logosNames`; `learnLogosNames()` adds to them, and a removal or disable that
+turns Logos's catalog off (the default, or the last enabled user repo under a
+spelling of its URL) reads them first when none are known; add, remove and
+enable calls made meanwhile wait for it. Mutations return a **non-empty error
+string on failure** and persist only when the registry was constructed with a
+config path.
 
 ```cpp
 RepositoryRegistry();                            // in-memory; user mutations error
@@ -197,6 +202,8 @@ explicit RepositoryRegistry(std::string configPath);  // persisted
 | Method | Description |
 |--------|-------------|
 | `void setFetcher(std::shared_ptr<Fetcher>)` | Set the metadata fetcher (defaults to `HttpsFetcher`). |
+| `void setIndexReader(IndexReader)` | How a removal or disable that turns Logos's catalog off reads its index. `PackageDownloaderLib` sets one that reads it as it reads every index (`downloadSource()` picks the transport); without one, nothing is read. |
+| `std::vector<std::string> logosNames() const` / `std::string learnLogosNames(const std::vector<std::string>&)` | The names only Logos publishes under (spec.md, Configuration). They only grow; a read that adds some writes only `logosNames` into the file on disk. |
 | `std::vector<Repository> list() const` | Default-first, then user repos in declared order; each with its `enabled` flag and resolved metadata. |
 | `std::string addRepository(const std::string& url)` | Add a user repo by its `logos-repo.json` URL; resolves metadata and persists. Empty string = success. |
 | `std::string removeRepository(const std::string& url)` | Remove any repo from `list()`. For the default URL, sets `defaultRemoved=true` — the row is omitted entirely; user re-adds by pasting the URL. Persists on success. |
