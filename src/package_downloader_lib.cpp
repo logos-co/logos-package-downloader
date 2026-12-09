@@ -412,17 +412,11 @@ constexpr long kConnectTimeoutSec = 10;
 // in-process package_downloader module both reach here).
 void applyCaBundle(CURL* c) {
 #ifdef _WIN32
-    // Windows has no filesystem CA bundle to probe for: trust anchors live in
-    // the system certificate store, reachable only through the Win32 crypto
-    // API. Every path below would miss, leaving curl on its compiled-in
-    // default -- which for a Nix-cross-built libcurl is a /nix/store path that
-    // does not exist on the target machine, so every HTTPS fetch fails with an
-    // opaque "fetch failed".
-    //
-    // CURLSSLOPT_NATIVE_CA (curl >= 7.71) makes the OpenSSL backend import the
-    // Windows store instead. Set rather than probed, so it is also correct on
-    // a machine whose certificates were updated after this binary was built.
-    curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
+    // libcurl uses Schannel here (nix/default.nix): Windows verifies the chain
+    // and fetches a root it lacks, as a fresh install must for ISRG Root X1.
+    // REVOKE_BEST_EFFORT: an unreachable CRL server doesn't fail the fetch.
+    curl_easy_setopt(c, CURLOPT_SSL_OPTIONS,
+                     (long)(CURLSSLOPT_NATIVE_CA | CURLSSLOPT_REVOKE_BEST_EFFORT));
     return;
 #else
     // { CAINFO file, CAPATH dir }. Both empty ⇒ nothing usable found, so

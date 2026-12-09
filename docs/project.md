@@ -289,8 +289,8 @@ clean master build, or `dev` for a dirty local build.
 
 | Command | Signature | Behaviour |
 |---------|-----------|-----------|
-| `list` | `lgpd [--repo <url-or-name>] [--category <cat>] [--json] list` | List all packages in the merged catalog (or one repo with `--repo`). `--category` filters case-insensitively. `--json` emits structured JSON; otherwise a `NAME / CATEGORY / TYPE / DESCRIPTION` table. Empty result prints `No packages found`. |
-| `search` | `lgpd [--repo <url-or-name>] [--json] search <query>` | Case-insensitive substring search over package `name` and `description`. Honours `--repo`. Exit 1 if the query is missing. |
+| `list` | `lgpd [--repo <url-or-name>] [--category <cat>] [--json] list` | List all packages in the merged catalog (or one repo with `--repo`). `--category` filters case-insensitively. `--json` emits structured JSON; otherwise a `NAME / CATEGORY / TYPE / DESCRIPTION` table. Empty result prints `No packages found`. A repository that couldn't be read is named on stderr, and an empty result then exits 1. |
+| `search` | `lgpd [--repo <url-or-name>] [--json] search <query>` | Case-insensitive substring search over package `name` and `description`. Honours `--repo`. Exit 1 if the query is missing, or if nothing matched and a repository couldn't be read (named on stderr). |
 | `info` | `lgpd [--repo <url-or-name>] [--json] info <package>` | Show one package's details, then all versions newest-first — each line is `version  releasedAt  shortRootHash  [signed]/[unsigned]`. Exit 1 if not found. |
 | `download` | `lgpd [--repo <url-or-name>] [--version <ver>] [--root-hash <hex>] [-o\|--output <dir>] download <package>` | Download a `.lgx`. `repo` empty = any enabled; `version` empty = newest; `root-hash` disambiguates same-version builds; `output` empty = a private per-user staging dir under the system temp dir (`TMPDIR` or `/tmp`), e.g. `/tmp/lgpd-1000/`. Verifies against the catalog before printing the local path. Exit 1 on failure (prints `FAILED`). |
 
