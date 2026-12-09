@@ -85,6 +85,13 @@ rules:
 - It can be **disabled** (`defaultDisabled` — row stays with `enabled=false`)
   or **removed** (`defaultRemoved` — row omitted). Re-adding
   `kDefaultRepositoryUrl` restores it. It is never stored as a user repo.
+- Its URL is matched however it is spelled: the case of the scheme and host,
+  an explicit `:443` on https, an empty port, trailing slashes on the path, a
+  fragment and surrounding spaces don't make another repository; the user
+  part, path and query do (`sameRepositoryUrl()`, used for every repository
+  the add, remove and enable calls name). A user repository stored under
+  exactly the URL a call names comes first: older clients compared URLs
+  exactly, so a config can hold one spelled like another.
 - It is **never written** into the user config's repository list; only user
   repositories are persisted. Its identity is compiled in.
 
@@ -98,8 +105,22 @@ User repositories are persisted to a JSON config file with a stable schema:
   "defaultRemoved":  false,
   "followIncludes":  true,
   "downloadSource":  "any",
+  "logosNames":      [ "wallet_ui", "wallet_ui_backend", ... ],
   "repositories": [ { "url": "...", "enabled": true }, ... ] }
 ```
+
+`logosNames` are the names only Logos publishes under: every package Logos's
+own index lists (wherever its catalog is configured or included) with a
+release of its own, and the `<name>_backend` of each app (a release whose
+manifest says `ui_qml`). They are learned whenever that index is read, over
+Logos Storage or HTTP ([Index](index-urls.md)). When none are known yet,
+removing or disabling the default repository reads them first, the same way,
+unless it is disabled already; a read that fails doesn't stop either. They
+only grow: a module may still let a caller in by one after Logos's catalog
+is gone. When a read adds some, only `logosNames` is written, into the file
+as it is on disk; a file that can't be read is left alone. A host that
+reserves them for Logos's signature reads them with
+`RepositoryRegistry::logosNames()` (the module's `getLogosNames()`).
 
 `downloadSource` (default `"any"`) picks the transports that a download or an
 index fetch may use:

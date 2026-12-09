@@ -118,6 +118,77 @@ bool releaseNamesPackage(const json& v, const std::string& packageName) {
     return !manifest.contains("name") || manifest.at("name") == json(packageName);
 }
 
+// ASCII only: the process locale mustn't change how a URL compares.
+std::string asciiLower(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+
+// `url` as sameRepositoryUrl() compares it: the scheme and host lowercased,
+// https's :443 or an empty port dropped, trailing slashes off the path, and
+// the fragment (never sent) dropped. The user part, path and query keep their
+// case.
+std::string repositoryUrlKey(const std::string& url) {
+    const auto first = url.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    std::string s = url.substr(first, url.find_last_not_of(" \t\r\n") - first + 1);
+    s = s.substr(0, s.find('#'));
+    const auto schemeEnd = s.find("://");
+    if (schemeEnd == std::string::npos) return s;
+    const auto authorityStart = schemeEnd + 3;
+    const auto pathStart = std::min(s.find_first_of("/?", authorityStart), s.size());
+    const std::string scheme = asciiLower(s.substr(0, schemeEnd));
+    const std::string authority = s.substr(authorityStart, pathStart - authorityStart);
+    const auto at = authority.rfind('@');
+    const std::string user = at == std::string::npos ? std::string() : authority.substr(0, at + 1);
+    std::string host = asciiLower(at == std::string::npos ? authority : authority.substr(at + 1));
+    if (scheme == "https" && host.size() > 4 && host.compare(host.size() - 4, 4, ":443") == 0)
+        host.resize(host.size() - 4);
+    else if (!host.empty() && host.back() == ':')
+        host.pop_back();
+    const auto queryStart = std::min(s.find('?', pathStart), s.size());
+    std::string path = s.substr(pathStart, queryStart - pathStart);
+    while (!path.empty() && path.back() == '/') path.pop_back();
+    return scheme + "://" + user + host + path + s.substr(queryStart);
+}
+
+bool isLogosCatalogUrl(const std::string& url) {
+    return sameRepositoryUrl(url, kDefaultRepositoryUrl);
+}
+
+// The names Logos's index `body` lists: each package with a release that is
+// its own (releaseNamesPackage()), and the backend (`<name>_backend`) of each
+// app (a release's manifest says ui_qml).
+std::vector<std::string> logosNamesInIndex(const std::string& body) {
+    std::vector<std::string> names;
+    json idx;
+    try {
+        idx = json::parse(body);
+    } catch (...) {
+        return names;
+    }
+    if (!idx.is_object() || !idx.contains("packages") || !idx["packages"].is_array()) return names;
+    for (const auto& pkg : idx["packages"]) {
+        if (!pkg.is_object() || !pkg.contains("name") || !pkg["name"].is_string()) continue;
+        const std::string name = pkg["name"].get<std::string>();
+        const auto versions = pkg.find("versions");
+        if (name.empty() || versions == pkg.end() || !versions->is_array()) continue;
+        bool listed = false, app = false;
+        for (const auto& v : *versions) {
+            if (!v.is_object() || !releaseNamesPackage(v, name)) continue;
+            listed = true;
+            const json& manifest = objOrEmpty(v, "manifest");
+            const auto type = manifest.find("type");
+            app = app || (type != manifest.end() && *type == json("ui_qml"));
+        }
+        if (!listed) continue;
+        names.push_back(name);
+        if (app) names.push_back(name + "_backend");
+    }
+    return names;
+}
+
 // ─── Download source ─────────────────────────────────────────────────────────
 
 // The transports a version is published on, read from `url` and `urls`.
@@ -837,6 +908,11 @@ struct VersionPrecedenceDesc {
 
 } // namespace
 
+bool sameRepositoryUrl(const std::string& a, const std::string& b) {
+    const std::string key = repositoryUrlKey(a);
+    return !key.empty() && key == repositoryUrlKey(b);
+}
+
 std::shared_ptr<Fetcher> makeHttpsFetcher() {
     return std::make_shared<HttpsFetcher>();
 }
@@ -861,6 +937,9 @@ struct RepositoryRegistry::Impl {
     std::vector<Repository> derivedRepos;
     bool followIncludes = true;
     DownloadSource downloadSource = DownloadSource::Any;
+    std::vector<std::string> logosNames;      // persisted, only grows
+    bool logosNamesUnsaved = false;
+    IndexReader indexReader;                  // reads Logos's index before the default goes
     std::shared_ptr<Fetcher> fetcher;
     mutable std::mutex mu;
 
@@ -884,6 +963,9 @@ struct RepositoryRegistry::Impl {
         if (!f.is_open()) return;
         try {
             json j; f >> j;
+            // First: a field of the wrong type below throws.
+            logosNames.clear();
+            addNamesLocked(namesIn(j));
             defaultDisabled = j.value("defaultDisabled", false);
             defaultRemoved  = j.value("defaultRemoved",  false);
             followIncludes  = j.value("followIncludes",  true);
@@ -909,12 +991,15 @@ struct RepositoryRegistry::Impl {
 
     std::string save() {
         if (!persistent) return "registry is in-memory only (pass --config <path>)";
+        // Names another instance saved meanwhile: they only grow.
+        if (auto saved = readConfig()) addNamesLocked(namesIn(*saved));
         json j;
         j["schemaVersion"] = 1;
         j["defaultDisabled"] = defaultDisabled;
         j["defaultRemoved"]  = defaultRemoved;
         j["followIncludes"]  = followIncludes;
         j["downloadSource"]  = downloadSourceName(downloadSource);
+        j["logosNames"]      = logosNames;
         json arr = json::array();
         for (const auto& r : userRepos) {
             json e;
@@ -923,6 +1008,12 @@ struct RepositoryRegistry::Impl {
             arr.push_back(std::move(e));
         }
         j["repositories"] = std::move(arr);
+        const std::string err = writeConfig(j);
+        if (err.empty()) logosNamesUnsaved = false;
+        return err;
+    }
+
+    std::string writeConfig(const json& j) const {
         std::error_code ec;
         fs::create_directories(fs::path(configPath).parent_path(), ec);
         std::ofstream f(configPath);
@@ -931,11 +1022,124 @@ struct RepositoryRegistry::Impl {
         return f.good() ? std::string() : ("write failed: " + configPath);
     }
 
-    // Resolve one repository's logos-repo.json (and its includes document)
-    // through `f`. Static and lock-free so refresh() can run it for several
-    // repositories at once with `mu` released; the fetcher is passed in
-    // because setFetcher may swap the member while a refresh is in flight.
-    static void refreshOne(Fetcher& f, Repository& r) {
+    // The config file as saved, when it holds a JSON object.
+    std::optional<json> readConfig() const {
+        std::ifstream f(configPath);
+        if (!f.is_open()) return std::nullopt;
+        try {
+            json j;
+            f >> j;
+            if (j.is_object()) return j;
+        } catch (...) {
+        }
+        return std::nullopt;
+    }
+
+    // The names config `j` holds: the non-empty strings under `logosNames`.
+    static std::vector<std::string> namesIn(const json& j) {
+        std::vector<std::string> names;
+        const auto it = j.find("logosNames");
+        if (it == j.end() || !it->is_array()) return names;
+        for (const auto& n : *it)
+            if (n.is_string() && !n.get<std::string>().empty()) names.push_back(n.get<std::string>());
+        return names;
+    }
+
+    // Adds `names` to logosNames, each once (case-insensitively). Needs `mu`.
+    bool addNamesLocked(const std::vector<std::string>& names) {
+        std::unordered_set<std::string> seen;
+        for (const auto& n : logosNames) seen.insert(asciiLower(n));
+        bool added = false;
+        for (const auto& n : names) {
+            if (n.empty() || !seen.insert(asciiLower(n)).second) continue;
+            logosNames.push_back(n);
+            added = true;
+        }
+        return added;
+    }
+
+    // Writes logosNames into the config file and nothing else: a catalog read
+    // changed nothing else, so neither a setting only this run holds nor an
+    // older copy of another instance's is saved. A file that is there but
+    // can't be read is left as it is. Needs `mu`.
+    std::string saveLogosNamesLocked() {
+        json j = {{"schemaVersion", 1}};
+        std::error_code ec;
+        if (fs::exists(configPath, ec)) {
+            auto saved = readConfig();
+            if (!saved) return "config file unreadable, names not saved: " + configPath;
+            j = std::move(*saved);
+            addNamesLocked(namesIn(j));
+        }
+        j["logosNames"] = logosNames;
+        return writeConfig(j);
+    }
+
+    // Adds `names` to logosNames and saves them when that changed anything or
+    // an earlier save failed. Needs `mu`.
+    std::string learnLocked(const std::vector<std::string>& names) {
+        const bool added = addNamesLocked(names);
+        if (!persistent || !(added || logosNamesUnsaved)) return {};
+        const std::string err = saveLogosNamesLocked();
+        logosNamesUnsaved = !err.empty();
+        return err;
+    }
+
+    // Whether `url` names the default: its URL however spelled, unless a user
+    // repository is stored under exactly that spelling (configs saved before
+    // URLs matched leniently can hold one). Needs `mu`.
+    bool namesDefaultLocked(const std::string& url) const {
+        if (url == defaultRepo.url) return true;
+        return sameRepositoryUrl(url, defaultRepo.url)
+            && std::none_of(userRepos.begin(), userRepos.end(),
+                            [&](const Repository& r) { return r.url == url; });
+    }
+
+    // The user repository `url` names: the one stored under exactly that
+    // spelling, else the first under another. Needs `mu`.
+    std::vector<Repository>::iterator findUserRepoLocked(const std::string& url) {
+        auto it = std::find_if(userRepos.begin(), userRepos.end(),
+                               [&](const Repository& r) { return r.url == url; });
+        if (it != userRepos.end()) return it;
+        return std::find_if(userRepos.begin(), userRepos.end(),
+                            [&](const Repository& r) { return sameRepositoryUrl(r.url, url); });
+    }
+
+    // Before Logos's catalog (`url`) is removed or turned off, its names, when
+    // none are known yet: nothing reads it until something needs it, so taking
+    // it away first would leave them unknown for good. Read through
+    // `indexReader`, as every index is; a read that fails lets it go all the
+    // same. Once it is off, its index isn't read.
+    void readLogosNamesBefore(const std::string& url) {
+        std::shared_ptr<Fetcher> f;
+        IndexReader read;
+        Repository logos;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (!persistent || !indexReader || defaultRemoved || defaultDisabled
+                || !logosNames.empty() || !namesDefaultLocked(url))
+                return;
+            f = fetcher;
+            read = indexReader;
+            logos = defaultRepo;
+        }
+        try {
+            // Only its index is needed, not its includes document.
+            if (logos.indexUrl.empty()) refreshOne(*f, logos, false);
+            if (logos.indexUrl.empty()) return;
+            const auto names = logosNamesInIndex(read(logos));
+            std::lock_guard<std::mutex> lock(mu);
+            learnLocked(names);
+        } catch (...) {
+        }
+    }
+
+    // Resolve one repository's logos-repo.json (and its includes document,
+    // unless `withIncludes` is false) through `f`. Static and lock-free so
+    // refresh() can run it for several repositories at once with `mu`
+    // released; the fetcher is passed in because setFetcher may swap the
+    // member while a refresh is in flight.
+    static void refreshOne(Fetcher& f, Repository& r, bool withIncludes = true) {
         r.resolveError.clear();
         // Stale includes from a previous resolve must not survive a failed
         // one, or an unreachable catalog keeps pulling in the catalogs it
@@ -971,7 +1175,7 @@ struct RepositoryRegistry::Impl {
             r.resolveError = "logos-repo.json: " + err;
             return;
         }
-        fetchIncludesDoc(f, parsed);
+        if (withIncludes) fetchIncludesDoc(f, parsed);
         r = std::move(parsed);
     }
 
@@ -1159,6 +1363,11 @@ void RepositoryRegistry::setFetcher(std::shared_ptr<Fetcher> fetcher) {
     impl_->fetcher = std::move(fetcher);
 }
 
+void RepositoryRegistry::setIndexReader(IndexReader read) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->indexReader = std::move(read);
+}
+
 std::vector<Repository> RepositoryRegistry::list() const {
     std::lock_guard<std::mutex> lock(impl_->mu);
     return impl_->listLocked();
@@ -1206,7 +1415,7 @@ std::string RepositoryRegistry::addRepository(const std::string& url) {
     std::lock_guard<std::mutex> lock(impl_->mu);
     if (!impl_->persistent) return "no config file (pass --config <path>)";
     if (url.empty()) return "url is empty";
-    if (url == impl_->defaultRepo.url) {
+    if (impl_->namesDefaultLocked(url)) {
         if (!impl_->defaultRemoved && !impl_->defaultDisabled)
             return "already registered: " + url;
         Repository probe = impl_->defaultRepo;
@@ -1219,9 +1428,8 @@ std::string RepositoryRegistry::addRepository(const std::string& url) {
         return impl_->save();
     }
     if (!isHttpsUrl(url)) return "unsupported URL scheme (https required in v1)";
-    for (const auto& r : impl_->userRepos) {
-        if (r.url == url) return "already registered: " + url;
-    }
+    if (impl_->findUserRepoLocked(url) != impl_->userRepos.end())
+        return "already registered: " + url;
     Repository r;
     r.url = url;
     r.enabled = true;
@@ -1234,35 +1442,33 @@ std::string RepositoryRegistry::addRepository(const std::string& url) {
 }
 
 std::string RepositoryRegistry::removeRepository(const std::string& url) {
+    impl_->readLogosNamesBefore(url);
     std::lock_guard<std::mutex> lock(impl_->mu);
     if (!impl_->persistent) return "no config file (pass --config <path>)";
-    if (url == impl_->defaultRepo.url) {
+    if (impl_->namesDefaultLocked(url)) {
         if (impl_->defaultRemoved) return "not registered: " + url;
         impl_->defaultRemoved = true;
         return impl_->save();
     }
-    auto it = std::find_if(impl_->userRepos.begin(), impl_->userRepos.end(),
-                           [&](const Repository& r) { return r.url == url; });
+    auto it = impl_->findUserRepoLocked(url);
     if (it == impl_->userRepos.end()) return "not registered: " + url;
     impl_->userRepos.erase(it);
     return impl_->save();
 }
 
 std::string RepositoryRegistry::setEnabled(const std::string& url, bool enabled) {
+    if (!enabled) impl_->readLogosNamesBefore(url);
     std::lock_guard<std::mutex> lock(impl_->mu);
     if (!impl_->persistent) return "no config file (pass --config <path>)";
-    if (url == impl_->defaultRepo.url) {
+    if (impl_->namesDefaultLocked(url)) {
         if (impl_->defaultRemoved) return "not registered: " + url;
         impl_->defaultDisabled = !enabled;
         return impl_->save();
     }
-    for (auto& r : impl_->userRepos) {
-        if (r.url == url) {
-            r.enabled = enabled;
-            return impl_->save();
-        }
-    }
-    return "not registered: " + url;
+    auto it = impl_->findUserRepoLocked(url);
+    if (it == impl_->userRepos.end()) return "not registered: " + url;
+    it->enabled = enabled;
+    return impl_->save();
 }
 
 std::string RepositoryRegistry::refresh() {
@@ -1355,6 +1561,16 @@ std::optional<Repository> RepositoryRegistry::findByUrlOrName(const std::string&
     return std::nullopt;
 }
 
+std::vector<std::string> RepositoryRegistry::logosNames() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->logosNames;
+}
+
+std::string RepositoryRegistry::learnLogosNames(const std::vector<std::string>& names) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->learnLocked(names);
+}
+
 bool RepositoryRegistry::isPersistent() const { return impl_->persistent; }
 std::string RepositoryRegistry::configPath() const { return impl_->configPath; }
 
@@ -1396,8 +1612,16 @@ struct PackageDownloaderLib::Impl {
 
     mutable std::mutex mu;
 
-    Impl() {}
-    explicit Impl(std::string configPath) : registry(std::move(configPath)) {}
+    Impl() { readIndexesForRegistry(); }
+    explicit Impl(std::string configPath) : registry(std::move(configPath)) {
+        readIndexesForRegistry();
+    }
+
+    // The registry reads Logos's index before the default goes as every index
+    // is read here, so the download source picks the transport.
+    void readIndexesForRegistry() {
+        registry.setIndexReader([this](const Repository& r) { return fetchIndex(r); });
+    }
 
     bool ensureMetadata() {
         std::lock_guard<std::mutex> lock(mu);
@@ -1471,6 +1695,16 @@ struct PackageDownloaderLib::Impl {
             done = {{}, std::string("index fetch failed: ") + e.what()};
         } catch (...) {
             done = {{}, "index fetch failed"};
+        }
+
+        // Logos's own index, however its catalog is configured or included and
+        // whichever transport served it, before any reader of it returns. A
+        // throw here would leave those readers waiting.
+        if (fetched && isLogosCatalogUrl(r.url)) {
+            try {
+                registry.learnLogosNames(logosNamesInIndex(done.body));
+            } catch (...) {
+            }
         }
 
         {
