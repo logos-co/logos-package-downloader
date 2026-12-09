@@ -29,7 +29,12 @@ std::string readFile(const fs::path& p) {
     return s.str();
 }
 
-bool haveOpensslCli() { return run("openssl version >/dev/null 2>&1"); }
+// The local server needs OpenSSL 3's CLI (stock macOS has LibreSSL) and
+// `timeout` (not on stock macOS either). Nix test builds have both.
+bool haveTlsTools() {
+    return run("openssl version 2>/dev/null | grep -q '^OpenSSL [3-9]'"
+               " && command -v timeout >/dev/null 2>&1");
+}
 
 // An HTTPS server on 127.0.0.1 whose certificate chains to a throwaway root.
 // It serves `connections` connections, trusted or not, then exits.
@@ -58,6 +63,7 @@ public:
         char line[512];
         while (fgets(line, sizeof line, server_)) {
             const std::string l(line);
+            output_ += l;
             if (l.rfind("ACCEPT ", 0) != 0) continue;
             port_ = std::stoi(l.substr(l.rfind(':') + 1));
             break;
@@ -70,6 +76,8 @@ public:
     }
 
     bool ready() const { return port_ > 0; }
+    // What went wrong when not ready().
+    std::string log() const { return readFile(dir_ / "certs.log") + output_; }
     std::string url() const { return "https://127.0.0.1:" + std::to_string(port_) + "/"; }
     const fs::path& dir() const { return dir_; }
     std::string rootPem() const { return readFile(dir_ / "root.pem"); }
@@ -79,6 +87,7 @@ private:
     fs::path dir_;
     FILE* server_ = nullptr;
     int port_ = 0;
+    std::string output_;
 };
 
 size_t discard(char*, size_t size, size_t n, void*) { return size * n; }
@@ -95,7 +104,7 @@ std::string fetchTrusting(const LocalTlsServer& server, const std::string* extra
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 20L);
     if (extra) {
         // A copy that dies before the transfer: libcurl must keep its own.
-        lgpd::detail::trustRoots(c, std::string(*extra));
+        EXPECT_EQ(lgpd::detail::trustRoots(c, std::string(*extra)), CURLE_OK);
     }
     const CURLcode res = curl_easy_perform(c);
     long code = 0;
@@ -113,11 +122,14 @@ TEST(BundledRoots, IncludeTheRootGitHubChainsTo) {
 #if LGPD_TEST_HAS_CA_BUNDLE
     const std::string_view pem = lgpd::detail::bundledRoots();
     ASSERT_FALSE(pem.empty());
-    EXPECT_NE(pem.find("ISRG Root X1\n-----BEGIN CERTIFICATE-----"), std::string_view::npos);
+    // nixpkgs labels each entry; the entry may be plain or TRUSTED.
+    EXPECT_NE(pem.find("\nISRG Root X1\n"), std::string_view::npos);
     size_t certs = 0;
-    for (size_t at = pem.find("-----BEGIN CERTIFICATE-----"); at != std::string_view::npos;
-         at = pem.find("-----BEGIN CERTIFICATE-----", at + 1))
-        ++certs;
+    for (const char* header : {"-----BEGIN CERTIFICATE-----",
+                               "-----BEGIN TRUSTED CERTIFICATE-----"})
+        for (size_t at = pem.find(header); at != std::string_view::npos;
+             at = pem.find(header, at + 1))
+            ++certs;
     EXPECT_GT(certs, 100u);
 #else
     EXPECT_TRUE(lgpd::detail::bundledRoots().empty());
@@ -126,9 +138,9 @@ TEST(BundledRoots, IncludeTheRootGitHubChainsTo) {
 }
 
 TEST(TrustRoots, TrustsTheRootsItIsGiven) {
-    if (!haveOpensslCli()) GTEST_SKIP() << "needs the openssl CLI";
+    if (!haveTlsTools()) GTEST_SKIP() << "needs OpenSSL 3's CLI and timeout";
     LocalTlsServer server(2);
-    ASSERT_TRUE(server.ready()) << readFile(server.dir() / "certs.log");
+    ASSERT_TRUE(server.ready()) << server.log();
 
     const std::string without = fetchTrusting(server, nullptr);
     EXPECT_NE(without.find("(curl error 60)"), std::string::npos) << without;
@@ -143,9 +155,9 @@ TEST(TrustRoots, TrustsTheRootsItIsGiven) {
 // rejected would fail every Windows transfer, so load all of it.
 TEST(TrustRoots, LoadTheWholeBundledList) {
 #if LGPD_TEST_HAS_CA_BUNDLE
-    if (!haveOpensslCli()) GTEST_SKIP() << "needs the openssl CLI";
+    if (!haveTlsTools()) GTEST_SKIP() << "needs OpenSSL 3's CLI and timeout";
     LocalTlsServer server(1);
-    ASSERT_TRUE(server.ready()) << readFile(server.dir() / "certs.log");
+    ASSERT_TRUE(server.ready()) << server.log();
     const std::string all = std::string(lgpd::detail::bundledRoots()) + server.rootPem();
     EXPECT_EQ(fetchTrusting(server, &all), "");
 #else
@@ -155,16 +167,16 @@ TEST(TrustRoots, LoadTheWholeBundledList) {
 
 TEST(TrustRoots, IgnoresAnEmptyBundle) {
     CURL* c = curl_easy_init();
-    lgpd::detail::trustRoots(c, {});
+    EXPECT_EQ(lgpd::detail::trustRoots(c, {}), CURLE_OK);
     curl_easy_cleanup(c);
 }
 
 // Both transfers report the verifier's reason, not only libcurl's generic
 // "SSL peer certificate or SSH remote key was not OK".
 TEST(HttpsFetcher, SaysWhyItDidNotTrustTheServer) {
-    if (!haveOpensslCli()) GTEST_SKIP() << "needs the openssl CLI";
+    if (!haveTlsTools()) GTEST_SKIP() << "needs OpenSSL 3's CLI and timeout";
     LocalTlsServer server(2);
-    ASSERT_TRUE(server.ready()) << readFile(server.dir() / "certs.log");
+    ASSERT_TRUE(server.ready()) << server.log();
     auto fetcher = lgpd::makeHttpsFetcher();
 
     std::string body;

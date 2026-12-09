@@ -80,13 +80,13 @@ std::optional<DownloadSource> parseDownloadSource(const std::string& name) {
 
 namespace detail {
 
-void trustRoots(CURL* c, std::string_view pem) {
-    if (pem.empty()) return;
+CURLcode trustRoots(CURL* c, std::string_view pem) {
+    if (pem.empty()) return CURLE_OK;
     curl_blob blob{};
     blob.data = const_cast<char*>(pem.data());
     blob.len = pem.size();
     blob.flags = CURL_BLOB_COPY;
-    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &blob);
+    return curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &blob);
 }
 
 // e.g. "SSL peer certificate or SSH remote key was not OK (curl error 60):
@@ -441,7 +441,8 @@ constexpr long kConnectTimeoutSec = 10;
 // probe the well-known per-distro/OS CA locations and pin them explicitly.
 // Resolved once and shared by every transfer (the lgpd CLI and the
 // in-process package_downloader module both reach here).
-void applyCaBundle(CURL* c) {
+// Returns a note for the failure detail when trust is incomplete, else "".
+std::string applyCaBundle(CURL* c) {
 #ifdef _WIN32
     // Windows has no filesystem CA bundle to probe for: trust anchors live in
     // the system certificate store, reachable only through the Win32 crypto
@@ -458,9 +459,13 @@ void applyCaBundle(CURL* c) {
     // adds the rest only when Windows' own verifier needs one; OpenSSL never
     // asks it, and Edge checks with its own list, so opening a site there
     // adds nothing. raw.githubusercontent.com chains to ISRG Root X1, one of
-    // those (logos-package-downloader#61). libcurl loads both.
-    detail::trustRoots(c, detail::bundledRoots());
-    return;
+    // those (logos-package-downloader#61). libcurl loads both. The list is
+    // the one this build was made with: a later nixpkgs bump refreshes it.
+    const CURLcode added = detail::trustRoots(c, detail::bundledRoots());
+    if (added != CURLE_OK)
+        return std::string("bundled root certificates not loaded: ") +
+               curl_easy_strerror(added);
+    return {};
 #else
     // { CAINFO file, CAPATH dir }. Both empty ⇒ nothing usable found, so
     // leave curl on its compiled-in default rather than break a working host.
@@ -501,7 +506,13 @@ void applyCaBundle(CURL* c) {
 
     if (!ca.first.empty())  curl_easy_setopt(c, CURLOPT_CAINFO, ca.first.c_str());
     if (!ca.second.empty()) curl_easy_setopt(c, CURLOPT_CAPATH, ca.second.c_str());
+    return {};
 #endif  // _WIN32
+}
+
+std::string withNote(std::string detail, const std::string& note) {
+    if (!note.empty()) detail += " (" + note + ")";
+    return detail;
 }
 
 class HttpsFetcher : public Fetcher {
@@ -514,7 +525,7 @@ public:
         curlInit();
         CURL* c = curl_easy_init();
         if (!c) return {false, "curl_easy_init failed"};
-        applyCaBundle(c);
+        const std::string trustNote = applyCaBundle(c);
         char errbuf[CURL_ERROR_SIZE] = "";
         curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
         out.clear();
@@ -542,7 +553,7 @@ public:
         curl_slist_free_all(hdrs);
         curl_easy_cleanup(c);
         if (res != CURLE_OK || code < 200 || code >= 300)
-            return {false, detail::curlFailDetail(res, code, errbuf)};
+            return {false, withNote(detail::curlFailDetail(res, code, errbuf), trustNote)};
         return {true, {}};
     }
 
@@ -584,7 +595,7 @@ public:
             return fail("curl_easy_init failed");
         }
 
-        applyCaBundle(c);
+        const std::string trustNote = applyCaBundle(c);
         char errbuf[CURL_ERROR_SIZE] = "";
         curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
         curl_easy_setopt(c, CURLOPT_URL, url.c_str());
@@ -615,7 +626,7 @@ public:
             return fail("download cancelled");
         }
         if (res != CURLE_OK || code < 200 || code >= 300) {
-            return fail(detail::curlFailDetail(res, code, errbuf));
+            return fail(withNote(detail::curlFailDetail(res, code, errbuf), trustNote));
         }
 
         return {true, {}};
