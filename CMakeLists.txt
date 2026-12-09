@@ -33,10 +33,32 @@ message(STATUS "Using lgx library at: ${LGX_ROOT}")
 find_library(LGX_LIB lgx PATHS ${LGX_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
 message(STATUS "Found lgx library: ${LGX_LIB}")
 
+# Root certificates compiled in (PEM; nix/default.nix passes nixpkgs' cacert).
+# Windows trusts them on top of its own store, which a fresh install fills
+# only on demand -- see applyCaBundle and logos-package-downloader#61.
+set(LGPD_CA_BUNDLE "" CACHE FILEPATH "PEM root certificates to compile in")
+if(WIN32 AND NOT LGPD_CA_BUNDLE)
+    message(FATAL_ERROR "Windows builds need -DLGPD_CA_BUNDLE=<PEM root bundle>: "
+        "without it HTTPS fails on a fresh Windows install")
+endif()
+set(LGPD_CA_BUNDLE_BYTES "")
+if(LGPD_CA_BUNDLE)
+    file(READ "${LGPD_CA_BUNDLE}" _lgpd_pem HEX)
+    if(_lgpd_pem STREQUAL "")
+        message(FATAL_ERROR "LGPD_CA_BUNDLE is empty: ${LGPD_CA_BUNDLE}")
+    endif()
+    string(REGEX REPLACE "(..)" "0x\\1," LGPD_CA_BUNDLE_BYTES "${_lgpd_pem}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${LGPD_CA_BUNDLE}")
+endif()
+configure_file(src/bundled_roots.cpp.in
+    "${CMAKE_CURRENT_BINARY_DIR}/bundled_roots.cpp" @ONLY)
+
 # Library sources
 set(LIB_SOURCES
     src/package_downloader_lib.cpp
     src/package_downloader_lib.h
+    src/trust_anchors.h
+    "${CMAKE_CURRENT_BINARY_DIR}/bundled_roots.cpp"
     src/progress_throttle.cpp
     src/progress_throttle.h
     src/lgpd.cpp

@@ -6,8 +6,10 @@ pkgs.stdenv.mkDerivation {
   version = common.version;
 
   inherit src;
-  inherit (common) nativeBuildInputs meta env;
+  inherit (common) meta env;
 
+  # openssl: the CLI serves the TLS tests' local HTTPS server.
+  nativeBuildInputs = common.nativeBuildInputs ++ [ pkgs.openssl ];
   buildInputs = common.buildInputs ++ [ pkgs.gtest ];
 
   configurePhase = ''
@@ -24,6 +26,7 @@ pkgs.stdenv.mkDerivation {
       -GNinja \
       -DCMAKE_BUILD_TYPE=Release \
       -DLGX_ROOT=${logosPackageLib} \
+      -DLGPD_CA_BUNDLE=${common.caBundle} \
       -DLGPD_BUILD_TESTS=ON
 
     runHook postConfigure

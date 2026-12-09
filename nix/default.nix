@@ -1,6 +1,9 @@
 # Common build configuration shared across all packages
 { pkgs, logosPackageLib }:
 
+let
+  caBundle = "${pkgs.buildPackages.cacert}/etc/ssl/certs/ca-bundle.crt";
+in
 {
   pname = "logos-package-downloader";
   # VERSION is only present on release branches; dev branches use a placeholder.
@@ -34,7 +37,12 @@
     # property appears to be honoured and exports nothing. Point it at the
     # target objdump explicitly.
     "-DCMAKE_OBJDUMP=${pkgs.stdenv.cc.bintools.bintools}/bin/${pkgs.stdenv.cc.targetPrefix}objdump"
+    # Root certificates compiled in, trusted on top of the Windows store
+    # (logos-package-downloader#61). Data only, so the build platform's copy.
+    "-DLGPD_CA_BUNDLE=${caBundle}"
   ];
+
+  inherit caBundle;
 
   env = {
     LGX_ROOT = "${logosPackageLib}";

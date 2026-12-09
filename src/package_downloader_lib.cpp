@@ -16,6 +16,7 @@
 
 #include "package_downloader_lib.h"
 #include "progress_throttle.h"
+#include "trust_anchors.h"
 
 #include <algorithm>
 #include <atomic>
@@ -76,6 +77,36 @@ std::optional<DownloadSource> parseDownloadSource(const std::string& name) {
     if (name == "http")  return DownloadSource::Http;
     return std::nullopt;
 }
+
+namespace detail {
+
+void trustRoots(CURL* c, std::string_view pem) {
+    if (pem.empty()) return;
+    curl_blob blob{};
+    blob.data = const_cast<char*>(pem.data());
+    blob.len = pem.size();
+    blob.flags = CURL_BLOB_COPY;
+    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &blob);
+}
+
+// e.g. "SSL peer certificate or SSH remote key was not OK (curl error 60):
+// SSL certificate OpenSSL verify result: unable to get local issuer
+// certificate (20)". Without the detail, a certificate the host can't verify
+// looked like a bad connection (logos-package-downloader#61).
+std::string curlFailDetail(CURLcode res, long httpCode, const char* errbuf) {
+    if (res == CURLE_OK)
+        return "HTTP status " + std::to_string(httpCode);
+    std::string s = std::string(curl_easy_strerror(res)) +
+                    " (curl error " + std::to_string(static_cast<int>(res)) + ")";
+    if (errbuf && *errbuf) {
+        std::string d(errbuf);
+        while (!d.empty() && (d.back() == '\n' || d.back() == '\r')) d.pop_back();
+        if (!d.empty()) s += ": " + d;
+    }
+    return s;
+}
+
+} // namespace detail
 
 namespace {
 
@@ -423,6 +454,12 @@ void applyCaBundle(CURL* c) {
     // Windows store instead. Set rather than probed, so it is also correct on
     // a machine whose certificates were updated after this binary was built.
     curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
+    // The store alone is not enough. A fresh install holds a few roots and
+    // adds the rest only when Windows' own verifier needs one; OpenSSL never
+    // asks it, and Edge checks with its own list, so opening a site there
+    // adds nothing. raw.githubusercontent.com chains to ISRG Root X1, one of
+    // those (logos-package-downloader#61). libcurl loads both.
+    detail::trustRoots(c, detail::bundledRoots());
     return;
 #else
     // { CAINFO file, CAPATH dir }. Both empty ⇒ nothing usable found, so
@@ -467,18 +504,6 @@ void applyCaBundle(CURL* c) {
 #endif  // _WIN32
 }
 
-// Compact reason a libcurl transfer failed: the libcurl error string (with
-// its numeric code) when the request never completed, else the non-2xx HTTP
-// status. Carried in FetchResult::error so an opaque "fetch failed"
-// becomes diagnosable — e.g. a host with no usable CA bundle reports
-// "SSL peer certificate or SSH remote key was not OK" instead of nothing.
-std::string curlFailDetail(CURLcode res, long httpCode) {
-    if (res != CURLE_OK)
-        return std::string(curl_easy_strerror(res)) +
-               " (curl error " + std::to_string(static_cast<int>(res)) + ")";
-    return "HTTP status " + std::to_string(httpCode);
-}
-
 class HttpsFetcher : public Fetcher {
 public:
     bool canHandle(const std::string& url) const override {
@@ -490,6 +515,8 @@ public:
         CURL* c = curl_easy_init();
         if (!c) return {false, "curl_easy_init failed"};
         applyCaBundle(c);
+        char errbuf[CURL_ERROR_SIZE] = "";
+        curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
         out.clear();
         // Cache-buster + no-cache headers so a reload right after an
         // upstream catalog change never re-serves a stale edge copy.
@@ -515,7 +542,7 @@ public:
         curl_slist_free_all(hdrs);
         curl_easy_cleanup(c);
         if (res != CURLE_OK || code < 200 || code >= 300)
-            return {false, curlFailDetail(res, code)};
+            return {false, detail::curlFailDetail(res, code, errbuf)};
         return {true, {}};
     }
 
@@ -558,6 +585,8 @@ public:
         }
 
         applyCaBundle(c);
+        char errbuf[CURL_ERROR_SIZE] = "";
+        curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
         curl_easy_setopt(c, CURLOPT_URL, url.c_str());
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curlWriteFile);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &f);
@@ -586,7 +615,7 @@ public:
             return fail("download cancelled");
         }
         if (res != CURLE_OK || code < 200 || code >= 300) {
-            return fail(curlFailDetail(res, code));
+            return fail(detail::curlFailDetail(res, code, errbuf));
         }
 
         return {true, {}};
