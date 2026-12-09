@@ -113,6 +113,34 @@ std::unique_ptr<lgpd::PackageDownloaderLib> makeLib(const CliOpts& o) {
     return lib;
 }
 
+// Prints each enabled repository (or include) that couldn't be read to stderr
+// and returns how many: an empty catalog is otherwise indistinguishable from
+// a failed fetch. Metadata resolves once per process, so this fetches nothing.
+int reportUnreadableRepos(lgpd::PackageDownloaderLib& lib) {
+    json repos;
+    try { repos = json::parse(lib.listRepositoriesJson()); } catch (...) { return 0; }
+    int failed = 0;
+    auto note = [&](const json& r) {
+        const std::string err = r.value("resolveError", "");
+        if (err.empty()) return;
+        std::cerr << "Warning: couldn't read " << r.value("url", "") << ": " << err << "\n";
+        ++failed;
+    };
+    for (const auto& r : repos) {
+        if (!r.value("enabled", true)) continue;
+        note(r);
+        for (const auto& inc : r.value("includes", json::array())) note(inc);
+    }
+    return failed;
+}
+
+// Exit status for an empty result: a failure when unreadable repos explain it.
+int emptyResult(int unreadable) {
+    if (unreadable == 0) return 0;
+    std::cerr << "Error: the catalog is incomplete; check the repositories above\n";
+    return 1;
+}
+
 int cmdList(const CliOpts& o) {
     auto lib = makeLib(o);
     std::string body = o.repo.empty()
@@ -122,6 +150,7 @@ int cmdList(const CliOpts& o) {
     try { packages = json::parse(body); } catch (...) {
         std::cerr << "Error: catalog parse failed\n"; return 1;
     }
+    const int unreadable = reportUnreadableRepos(*lib);
     if (!o.category.empty()) {
         json filtered = json::array();
         std::string want = o.category;
@@ -133,7 +162,7 @@ int cmdList(const CliOpts& o) {
         }
         packages = std::move(filtered);
     }
-    if (packages.empty()) { std::cout << "No packages found\n"; return 0; }
+    if (packages.empty()) { std::cout << "No packages found\n"; return emptyResult(unreadable); }
     if (o.jsonOutput) { std::cout << packages.dump(2) << "\n"; return 0; }
     std::cout << "Found " << packages.size() << " package(s):\n\n";
     printPackageTable(packages);
@@ -150,6 +179,7 @@ int cmdSearch(const CliOpts& o, const std::string& query) {
     } catch (...) {
         std::cerr << "Error: catalog parse failed\n"; return 1;
     }
+    const int unreadable = reportUnreadableRepos(*lib);
     std::string q = query;
     std::transform(q.begin(), q.end(), q.begin(), ::tolower);
     json hits = json::array();
@@ -160,7 +190,10 @@ int cmdSearch(const CliOpts& o, const std::string& query) {
         if (n.find(q) != std::string::npos || d.find(q) != std::string::npos)
             hits.push_back(p);
     }
-    if (hits.empty()) { std::cout << "No packages found matching '" << query << "'\n"; return 0; }
+    if (hits.empty()) {
+        std::cout << "No packages found matching '" << query << "'\n";
+        return emptyResult(unreadable);
+    }
     if (o.jsonOutput) { std::cout << hits.dump(2) << "\n"; return 0; }
     std::cout << "Found " << hits.size() << " package(s):\n\n";
     printPackageTable(hits);
@@ -173,6 +206,7 @@ int cmdInfo(const CliOpts& o, const std::string& name) {
     try { packages = json::parse(
         o.repo.empty() ? lib->getCatalogJson() : lib->getCatalogForRepoJson(o.repo));
     } catch (...) { std::cerr << "Error: catalog parse failed\n"; return 1; }
+    reportUnreadableRepos(*lib);
     json found;
     for (const auto& p : packages) {
         if (p.value("name", "") == name) { found = p; break; }
