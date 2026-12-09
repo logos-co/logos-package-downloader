@@ -86,12 +86,14 @@ rules:
   or **removed** (`defaultRemoved` — row omitted). Re-adding
   `kDefaultRepositoryUrl` restores it. It is never stored as a user repo.
 - Its URL is matched however it is spelled: the case of the scheme and host,
-  an explicit `:443` on https, an empty port, trailing slashes on the path, a
-  fragment and surrounding spaces don't make another repository; the user
-  part, path and query do (`sameRepositoryUrl()`, used for every repository
-  the add, remove and enable calls name). A user repository stored under
-  exactly the URL a call names comes first: older clients compared URLs
-  exactly, so a config can hold one spelled like another.
+  an explicit `:443` on https, an empty port, a fragment and surrounding spaces
+  don't make another repository; the user part, path (trailing slashes
+  included: a server may serve `/a` and `/a/` differently) and query do
+  (`sameRepositoryUrl()`, used for every repository the add, remove and enable
+  calls name). A call names the repository stored
+  under exactly the URL it gives, else a user repository under another
+  spelling of it, else the default: older clients compared URLs exactly, so a
+  config can hold one spelled like another, Logos's URL included.
 - It is **never written** into the user config's repository list; only user
   repositories are persisted. Its identity is compiled in.
 
@@ -113,14 +115,22 @@ User repositories are persisted to a JSON config file with a stable schema:
 own index lists (wherever its catalog is configured or included) with a
 release of its own, and the `<name>_backend` of each app (a release whose
 manifest says `ui_qml`). They are learned whenever that index is read, over
-Logos Storage or HTTP ([Index](index-urls.md)). When none are known yet,
-removing or disabling the default repository reads them first, the same way,
-unless it is disabled already; a read that fails doesn't stop either. They
-only grow: a module may still let a caller in by one after Logos's catalog
-is gone. When a read adds some, only `logosNames` is written, into the file
-as it is on disk; a file that can't be read is left alone. A host that
-reserves them for Logos's signature reads them with
-`RepositoryRegistry::logosNames()` (the module's `getLogosNames()`).
+Logos Storage or HTTP ([Index](index-urls.md)). When none are known yet and
+a removal or disable turns Logos's catalog off (the default repository, or
+the last enabled user repository under a spelling of its URL that can be
+fetched), they are read first from Logos's URL, the same way; a read that
+fails doesn't stop the change, and a call stopped during it leaves the
+catalog on. Add, remove and enable calls made meanwhile wait for it, and
+land after it. They only grow, unless the file is
+replaced or deleted (`lgpd config init` writes a new one): a module may still
+let a caller in by one after Logos's catalog is gone. When a read adds some,
+only `logosNames` is written, into the file as it is on disk; a file that
+can't be read is left alone. Every save first takes in the names already in
+the file, so instances sharing it keep each other's, unless two save at the
+same moment; a name lost that way comes back only when Logos's index is read
+again. A save cut short leaves a file that loads as a new one, with Logos's
+catalog on again. A host that reserves them for Logos's signature reads them
+with `RepositoryRegistry::logosNames()`.
 
 `downloadSource` (default `"any"`) picks the transports that a download or an
 index fetch may use:
@@ -135,8 +145,9 @@ operator decides what appears under the including one — so a user who wants
 only the sources they added themselves can set it to `false`, or pass
 `--no-includes`.
 
-Only the **bare facts** — each repository's URL and whether it is enabled, plus
-the default-disabled flag — are stored. All resolved metadata (name,
+Only the **bare facts** — each repository's URL and whether it is enabled, the
+default's flags and the settings above — are stored, plus `logosNames`, the
+one thing kept from what was fetched. All resolved metadata (name,
 displayName, indexUrl, signers) is **fetched at runtime** from each
 `logos-repo.json`, never cached to disk. Without a config file the client runs
 **in-memory**: the default repository works, but there is nowhere to persist

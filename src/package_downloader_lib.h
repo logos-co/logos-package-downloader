@@ -16,9 +16,9 @@ namespace lgpd {
 extern const char* kDefaultRepositoryUrl;
 
 /// Whether `a` and `b` are one repository's URL: the case of the scheme and
-/// host, an explicit :443 on https, an empty port, trailing slashes on the
-/// path, a fragment and surrounding spaces don't make another one; the user
-/// part, path and query do.
+/// host, an explicit :443 on https, an empty port, a fragment and surrounding
+/// spaces don't make another one; the user part, path (a trailing slash too)
+/// and query do.
 bool sameRepositoryUrl(const std::string& a, const std::string& b);
 
 struct FetchResult {
@@ -209,8 +209,9 @@ struct Repository {
     std::vector<PackageSelector> selectors;
 };
 
-/// Registry of repositories. Persists `{ url, enabled }` plus a
-/// `defaultDisabled` flag. When enabled, the default repo is listed first;
+/// Registry of repositories. Persists `{ url, enabled }`, the default's
+/// `defaultDisabled` and `defaultRemoved` flags, the settings, and
+/// logosNames(). When enabled, the default repo is listed first;
 /// when disabled it is omitted from `list()` entirely. Only user repos are
 /// written into `repositories[]`.
 class RepositoryRegistry {
@@ -233,10 +234,11 @@ public:
     /// Reads a repository's index: its body, or empty when it can't be read.
     using IndexReader = std::function<std::string(const Repository&)>;
 
-    /// How removeRepository() and setEnabled() read Logos's index before the
-    /// default goes. PackageDownloaderLib sets one that reads it as it reads
+    /// How removeRepository() and setEnabled() read Logos's index before its
+    /// catalog goes. PackageDownloaderLib sets one that reads it as it reads
     /// every index, over the transports downloadSource() allows. Without one,
-    /// nothing is read.
+    /// nothing is read. It mustn't add, remove or enable repositories: those
+    /// calls wait for the read.
     void setIndexReader(IndexReader read);
 
     /// Returns the in-memory list, default-first (when not disabled) then
@@ -271,8 +273,9 @@ public:
 
     /// Add a user repo by URL, or re-enable the default repo when `url` is
     /// `kDefaultRepositoryUrl` (sameRepositoryUrl(), as the add, remove and
-    /// enable calls match every URL; a repo stored under exactly `url` comes
-    /// first). The URL must point to a `logos-repo.json`
+    /// enable calls match every URL: a repo stored under exactly `url` first,
+    /// then a user repo under another spelling, then the default). The URL
+    /// must point to a `logos-repo.json`
     /// (or wherever the client can fetch one). On success persists the
     /// updated config to disk. Returns an empty string on success, or an
     /// error message.
@@ -280,15 +283,18 @@ public:
 
     /// Remove a user repo by URL, or permanently disable the default repo
     /// (sets `defaultRemoved`; `list()` omits it). Persists on success.
-    /// Before the default goes, reads Logos's names when none are known yet
-    /// and it isn't off (logosNames(), setIndexReader()); a read that fails
-    /// doesn't stop it.
+    /// When that turns Logos's catalog off (the default, or the last enabled
+    /// user repo under a spelling of its URL that can be fetched) and no
+    /// logosNames() are known yet, reads them from Logos's URL first
+    /// (setIndexReader()); a read that fails doesn't stop it. Stopped during
+    /// the read, it leaves the catalog on. Add, remove and enable calls made
+    /// meanwhile wait for it, and land after it.
     std::string removeRepository(const std::string& url);
 
     /// Enable or disable a repo. Allowed for any entry. Toggling the
     /// default sets the `defaultDisabled` flag in the config file (same
-    /// omit-from-list semantics as `removeRepository` on the default), and
-    /// turning it off reads Logos's names first, as removing it does.
+    /// omit-from-list semantics as `removeRepository` on the default).
+    /// Turning Logos's catalog off reads its names, as removing it does.
     std::string setEnabled(const std::string& url, bool enabled);
 
     /// The names only Logos publishes under: every package its own index lists
@@ -305,17 +311,18 @@ public:
     /// any.
     std::string learnLogosNames(const std::vector<std::string>& names);
 
-    /// Re-fetch `logos-repo.json` for every enabled repo (skips a disabled
-    /// default), then walk their includes. Repositories are fetched
+    /// Re-fetch `logos-repo.json` for every configured repo (all but a
+    /// removed default), then walk their includes. Repositories are fetched
     /// concurrently (a bounded number at a time) with the registry unlocked,
     /// so the call costs about the slowest fetch per batch rather than the
     /// sum, and the registry's own readers (`list()`, `findByUrlOrName()`)
     /// stay responsive meanwhile. `PackageDownloaderLib` still holds its own
     /// lock across the first refresh it triggers (see ensureMetadata), so
-    /// other library calls wait for that one. After calling, `list()`
-    /// returns entries with resolved metadata fields populated. Returns an empty string on overall success or a summary of
-    /// fetch errors (the registry is best-effort: failures are recorded
-    /// per-entry in `resolveError` but do not abort).
+    /// other library calls wait for that one, as does reading Logos's names
+    /// before its catalog goes. After calling, `list()` returns entries with
+    /// resolved metadata fields populated. Returns an empty string on overall
+    /// success or a summary of fetch errors (the registry is best-effort:
+    /// failures are recorded per-entry in `resolveError` but do not abort).
     std::string refresh();
 
     /// Look up a repo by URL or by canonical name. Returns nullopt if no

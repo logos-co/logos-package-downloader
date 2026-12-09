@@ -19,12 +19,46 @@
 #include <mutex>
 #include <tuple>
 #include <memory>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
+
+namespace {
+// Every test's files go in a folder of this run's own, removed when it ends:
+// the names std::rand() gives repeat from run to run, and a test that fails
+// leaves its files behind.
+class RunTempDir : public ::testing::Environment {
+public:
+    void SetUp() override {
+        const fs::path base = fs::temp_directory_path();
+        std::random_device seed;
+        for (;;) {
+            dir_ = base / ("lgpd_tests_" + std::to_string(seed()));
+            std::error_code ec;
+            if (fs::create_directory(dir_, ec)) break;
+            if (ec) throw std::runtime_error("cannot make " + dir_.string() + ": " + ec.message());
+        }
+#ifdef _WIN32
+        _putenv_s("TMP", dir_.string().c_str());
+#else
+        ::setenv("TMPDIR", dir_.c_str(), 1);
+#endif
+    }
+    void TearDown() override {
+        std::error_code ec;
+        fs::remove_all(dir_, ec);
+    }
+
+private:
+    fs::path dir_;
+};
+[[maybe_unused]] ::testing::Environment* const kRunTempDir =
+    ::testing::AddGlobalTestEnvironment(new RunTempDir);
+}  // namespace
 
 // ─── Mock fetcher: serve a canned catalog so the resolver can be tested
 //     without a network. Answers the default repo's logos-repo.json and the
@@ -4368,6 +4402,43 @@ size_t getsOf(MockFetcher& f, const std::string& url) {
 
 const std::vector<std::string> kCatalogNames{"blockchain_module", "blockchain_ui",
                                              "blockchain_ui_backend"};
+
+std::string fileBody(const fs::path& path) {
+    std::ifstream in(path);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+void removeConfig(const fs::path& cfg) {
+    std::error_code ec;
+    fs::remove(cfg, ec);
+}
+
+// Serves Logos's catalog as catalogFetcher() does, but throws when asked for
+// `throwFor`, and waits for `hold` when asked for `holdFor` (`entered` says it
+// got there).
+class ScriptedFetcher : public MockFetcher {
+public:
+    std::string throwFor;
+    std::string holdFor;
+    std::shared_future<void> hold;
+    std::promise<void> entered;
+    std::once_flag enteredOnce;
+
+    ScriptedFetcher() {
+        auto catalog = catalogFetcher("blockchain_module");
+        repoJson = catalog->repoJson;
+        indexJson = catalog->indexJson;
+    }
+
+    lgpd::FetchResult get(const std::string& url, std::string& out) override {
+        if (url == throwFor) throw std::runtime_error("fetcher threw");
+        if (url == holdFor && hold.valid()) {
+            std::call_once(enteredOnce, [this] { entered.set_value(); });
+            hold.wait();
+        }
+        return MockFetcher::get(url, out);
+    }
+};
 }  // namespace
 
 // Every package Logos's own index lists, and each app's backend, saved with the
@@ -4440,7 +4511,7 @@ TEST(LogosNames, OnlyLogossOwnReleases) {
 TEST(LogosNames, ReadUnderAnotherSpellingOfLogossUrl) {
     auto mock = catalogFetcher("blockchain_module");
     const std::string spelled =
-        "https://RAW.GitHubUserContent.com:443/logos-co/logos-modules-release/refs/heads/main/logos-repo.json/";
+        "https://RAW.GitHubUserContent.com:443/logos-co/logos-modules-release/refs/heads/main/logos-repo.json";
     mock->byUrl[spelled] = mock->repoJson;
     mock->repoJson.clear();
     const fs::path cfg = namesConfig("spelled");
@@ -4455,11 +4526,11 @@ TEST(LogosNames, ReadUnderAnotherSpellingOfLogossUrl) {
 }
 
 // Nothing reads Logos's catalog until something needs it, so taking it away
-// first reads its names; a read that fails lets it go all the same.
-TEST(LogosNames, ReadBeforeLogossCatalogIsRemovedOrTurnedOff) {
+// reads its names; a read that fails lets it go all the same.
+TEST(LogosNames, ReadAsLogossCatalogIsRemovedOrTurnedOff) {
     for (const bool remove : {true, false}) {
         SCOPED_TRACE(remove ? "removed" : "turned off");
-        const fs::path cfg = namesConfig("before");
+        const fs::path cfg = namesConfig("as_it_goes");
         auto mock = catalogFetcher("blockchain_module");
         lgpd::PackageDownloaderLib lib(cfg.string());
         lib.setFetcher(mock);
@@ -4491,21 +4562,28 @@ TEST(LogosNames, RemovedOrTurnedOffEvenWhenTheyCantBeRead) {
     }
 }
 
-// Once Logos's catalog is off, nothing reads it: not turning it off again,
-// nor removing it.
+// Once Logos's catalog is off or removed, nothing reads it: not turning it
+// off again, nor removing it.
 TEST(LogosNames, NotReadOnceLogossCatalogIsOff) {
-    const fs::path cfg = namesConfig("off");
-    lgpd::PackageDownloaderLib lib(cfg.string());
-    lib.setFetcher(std::make_shared<MockFetcher>());  // unread as it is turned off
-    ASSERT_TRUE(lib.registry().setEnabled(lgpd::kDefaultRepositoryUrl, false).empty());
-    auto mock = catalogFetcher("blockchain_module");
-    lib.setFetcher(mock);
-    EXPECT_TRUE(lib.registry().setEnabled(lgpd::kDefaultRepositoryUrl, false).empty());
-    EXPECT_TRUE(lib.registry().removeRepository(lgpd::kDefaultRepositoryUrl).empty());
-    EXPECT_EQ(getsOf(*mock, lgpd::kDefaultRepositoryUrl), 0u);
-    EXPECT_EQ(getsOf(*mock, kIndexUrl), 0u);
-    EXPECT_TRUE(lib.registry().logosNames().empty());
-    std::error_code ec; fs::remove(cfg, ec);
+    for (const bool removed : {false, true}) {
+        SCOPED_TRACE(removed ? "removed" : "turned off");
+        const fs::path cfg = namesConfig("off");
+        lgpd::PackageDownloaderLib lib(cfg.string());
+        lib.setFetcher(std::make_shared<MockFetcher>());  // can't be read
+        ASSERT_TRUE((removed ? lib.registry().removeRepository(lgpd::kDefaultRepositoryUrl)
+                             : lib.registry().setEnabled(lgpd::kDefaultRepositoryUrl, false))
+                        .empty());
+        auto mock = catalogFetcher("blockchain_module");
+        lib.setFetcher(mock);
+        const std::string off = lib.registry().setEnabled(lgpd::kDefaultRepositoryUrl, false);
+        const std::string gone = lib.registry().removeRepository(lgpd::kDefaultRepositoryUrl);
+        EXPECT_EQ(off.empty(), !removed) << off;  // removed: "not registered"
+        EXPECT_EQ(gone.empty(), !removed) << gone;
+        EXPECT_EQ(getsOf(*mock, lgpd::kDefaultRepositoryUrl), 0u);
+        EXPECT_EQ(getsOf(*mock, kIndexUrl), 0u);
+        EXPECT_TRUE(lib.registry().logosNames().empty());
+        removeConfig(cfg);
+    }
 }
 
 // Known names are kept, not read again.
@@ -4527,6 +4605,59 @@ TEST(LogosNames, LearnedOnceCaseInsensitively) {
     EXPECT_EQ(lib.registry().logosNames(), std::vector<std::string>({"wallet_ui"}));
 }
 
+// A name that isn't UTF-8 can't be saved as JSON, so it isn't kept, and the
+// file isn't touched by a save that would fail.
+TEST(LogosNames, OnlyUtf8NamesAreKept) {
+    const fs::path cfg = namesConfig("utf8");
+    lgpd::PackageDownloaderLib lib(cfg.string());
+    EXPECT_TRUE(lib.registry().learnLogosNames({"bad\xff", "tor_ui"}).empty());
+    EXPECT_EQ(lib.registry().logosNames(), std::vector<std::string>({"tor_ui"}));
+    EXPECT_EQ(savedConfig(cfg).at("logosNames"), json::array({"tor_ui"}));
+    removeConfig(cfg);
+}
+
+// Nor is a repository URL that isn't: it is refused, and saving still works.
+TEST(Registry, AUrlThatIsntUtf8IsRefused) {
+    const fs::path cfg = namesConfig("utf8_url");
+    auto mock = catalogFetcher("blockchain_module");
+    const std::string acme = "https://acme.local/logos-repo.json";
+    const std::string bad = "https://acme.local/\xff/logos-repo.json";
+    mock->byUrl[acme] = repoManifest("acme", "Acme");
+    mock->byUrl[bad] = repoManifest("bad", "Bad");
+    lgpd::PackageDownloaderLib lib(cfg.string());
+    lib.setFetcher(mock);
+    ASSERT_TRUE(lib.registry().addRepository(acme).empty());
+    EXPECT_EQ(lib.registry().addRepository(bad), "url is not UTF-8");
+    EXPECT_EQ(lib.registry().list().size(), 2u);
+    EXPECT_TRUE(lib.registry().setDownloadSource(lgpd::DownloadSource::Http).empty());
+    EXPECT_EQ(savedConfig(cfg).at("repositories").size(), 1u);
+    removeConfig(cfg);
+}
+
+// `/a` and `/a/` may be two files on a server, so they are two repositories.
+// Logos's URL with a slash isn't Logos's catalog: GitHub serves no file there.
+TEST(Registry, ATrailingSlashMakesAnotherRepository) {
+    const fs::path cfg = namesConfig("slash");
+    auto mock = catalogFetcher("blockchain_module");
+    const std::string acme = "https://acme.local/catalog";
+    mock->byUrl[acme] = repoManifest("acme", "Acme");
+    mock->byUrl[acme + "/"] = repoManifest("acme_dir", "Acme dir");
+    lgpd::PackageDownloaderLib lib(cfg.string());
+    lib.setFetcher(mock);
+    ASSERT_TRUE(lib.registry().addRepository(acme).empty());
+    ASSERT_TRUE(lib.registry().addRepository(acme + "/").empty());
+    EXPECT_TRUE(lib.registry().setEnabled(acme + "/", false).empty());
+    EXPECT_TRUE(lib.registry().removeRepository(acme).empty());
+    const auto rows = lib.registry().list();
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_TRUE(rows.front().isDefault);
+    EXPECT_EQ(rows.back().url, acme + "/");
+    EXPECT_FALSE(rows.back().enabled);
+    EXPECT_FALSE(lgpd::sameRepositoryUrl(lgpd::kDefaultRepositoryUrl,
+                                         std::string(lgpd::kDefaultRepositoryUrl) + "/"));
+    removeConfig(cfg);
+}
+
 // Another spelling of a URL is the same repository: re-adding Logos's catalog
 // that way restores it, and a user repository isn't added twice.
 TEST(Registry, AnotherSpellingIsTheSameRepository) {
@@ -4536,7 +4667,7 @@ TEST(Registry, AnotherSpellingIsTheSameRepository) {
     lib.setFetcher(mock);
     ASSERT_TRUE(lib.registry().removeRepository(lgpd::kDefaultRepositoryUrl).empty());
     const std::string spelled =
-        " HTTPS://Raw.GitHubUserContent.com/logos-co/logos-modules-release/refs/heads/main/logos-repo.json/ ";
+        " HTTPS://Raw.GitHubUserContent.com/logos-co/logos-modules-release/refs/heads/main/logos-repo.json ";
     EXPECT_TRUE(lib.registry().addRepository(spelled).empty());
     auto repos = lib.registry().list();
     ASSERT_EQ(repos.size(), 1u);
@@ -4547,10 +4678,10 @@ TEST(Registry, AnotherSpellingIsTheSameRepository) {
     const std::string acme = "https://acme.local/logos-repo.json";
     mock->byUrl[acme] = repoManifest("acme", "Acme");
     EXPECT_TRUE(lib.registry().addRepository(acme).empty());
-    EXPECT_NE(lib.registry().addRepository("https://ACME.local/logos-repo.json//").find("already registered"),
+    EXPECT_NE(lib.registry().addRepository("https://ACME.local/logos-repo.json#top").find("already registered"),
               std::string::npos);
     EXPECT_TRUE(lib.registry().setEnabled("https://acme.LOCAL:443/logos-repo.json", false).empty());
-    EXPECT_TRUE(lib.registry().removeRepository("https://Acme.local/logos-repo.json/").empty());
+    EXPECT_TRUE(lib.registry().removeRepository(" https://Acme.local/logos-repo.json").empty());
     EXPECT_EQ(lib.registry().list().size(), 1u);
     // The path is not the host: another case there is another file.
     EXPECT_FALSE(lgpd::sameRepositoryUrl(acme, "https://acme.local/Logos-Repo.json"));
@@ -4569,7 +4700,7 @@ TEST(LogosNames, ReadOverLogosStorage) {
 
 // The read before Logos's catalog goes takes the transports the download
 // source allows, as every index read does.
-TEST(LogosNames, ReadBeforeRemovalTakesTheDownloadSourcesTransports) {
+TEST(LogosNames, ReadOnRemovalTakesTheDownloadSourcesTransports) {
     for (auto source : {lgpd::DownloadSource::Any, lgpd::DownloadSource::Logos,
                         lgpd::DownloadSource::Http}) {
         SCOPED_TRACE(lgpd::downloadSourceName(source));
@@ -4604,7 +4735,40 @@ TEST(LogosNames, RemovedUnreadWhenOnlyLogosStorageMayReadItAndCant) {
     std::error_code ec; fs::remove(cfg, ec);
 }
 
-// A reader that shared the fetch of Logos's index returns with its names known.
+// A fetch a new download source overtook isn't cached, but still teaches the
+// names it read.
+TEST(LogosNames, LearnedFromAnOvertakenFetch) {
+    auto storage = std::make_shared<IndexStorageFetcher>();
+    storage->index = indexBody("storage_module");
+    std::promise<void> release;
+    storage->hold = release.get_future().share();
+    auto entered = storage->entered.get_future();
+    lgpd::PackageDownloaderLib lib;
+    setUpIndexLib(lib, storage, lgpd::DownloadSource::Any);
+    lib.listRepositoriesJson();  // resolve the metadata before the race
+
+    std::thread a([&] { lib.getCatalogJson(); });
+    const bool started = entered.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    bool overtook = false;
+    if (started) {
+        lib.registry().setDownloadSource(lgpd::DownloadSource::Http);
+        // Aside: one that didn't overtake would wait for the held fetch.
+        auto overtaking = std::async(std::launch::async, [&] { lib.getCatalogJson(); });
+        overtook = overtaking.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        release.set_value();
+        overtaking.wait();
+    } else {
+        release.set_value();
+    }
+    a.join();
+    ASSERT_TRUE(started);
+    EXPECT_TRUE(overtook);
+    EXPECT_EQ(sortedNames(lib.registry().logosNames()),
+              std::vector<std::string>({"http_module", "storage_module"}));
+}
+
+// A read that waits for another's fetch finds the names learned when it
+// returns.
 TEST(LogosNames, KnownWhenASharedReadReturns) {
     auto storage = std::make_shared<IndexStorageFetcher>();
     storage->index = indexBody("storage_module");
@@ -4617,16 +4781,19 @@ TEST(LogosNames, KnownWhenASharedReadReturns) {
 
     std::vector<std::string> seen;
     std::thread a([&] { lib.getCatalogJson(); });
-    ASSERT_EQ(entered.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-    std::thread b([&] {
-        lib.getCatalogJson();
-        seen = lib.registry().logosNames();
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const bool started = entered.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    std::thread b;
+    if (started) {
+        b = std::thread([&] {
+            lib.getCatalogJson();
+            seen = lib.registry().logosNames();
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
     release.set_value();
     a.join();
-    b.join();
-
+    if (b.joinable()) b.join();
+    ASSERT_TRUE(started);
     EXPECT_EQ(storage->gets, 1);
     EXPECT_EQ(seen, std::vector<std::string>({"storage_module"}));
 }
@@ -4706,26 +4873,39 @@ TEST(LogosNames, SavingThemWritesNothingElse) {
     std::error_code ec; fs::remove(cfg, ec);
 }
 
-// A config file that can't be read isn't replaced by a read: the names wait
-// in memory and are saved once it can be.
+// A config file that can't be read, or holds JSON that isn't an object, isn't
+// replaced by a read: the names wait in memory and are saved once it can be.
 TEST(LogosNames, AnUnreadableConfigIsLeftAlone) {
-    const fs::path cfg = namesConfig("junk");
-    std::ofstream(cfg) << "{ not json";
+    for (const char* body : {"{ not json", "[]"}) {
+        SCOPED_TRACE(body);
+        const fs::path cfg = namesConfig("junk");
+        std::ofstream(cfg) << body;
+        lgpd::PackageDownloaderLib lib(cfg.string());
+        lib.setFetcher(catalogFetcher("blockchain_module"));
+        lib.getCatalogJson();
+        EXPECT_EQ(sortedNames(lib.registry().logosNames()), kCatalogNames);
+        EXPECT_EQ(fileBody(cfg), body);
+        std::ofstream(cfg) << json{{"repositories", json::array({json{{"url", kBRepo}}})}}.dump();
+        EXPECT_TRUE(lib.registry().learnLogosNames({}).empty());
+        const json saved = savedConfig(cfg);
+        EXPECT_EQ(saved.at("repositories").size(), 1u);
+        EXPECT_EQ(sortedNames(saved.at("logosNames").get<std::vector<std::string>>()), kCatalogNames);
+        removeConfig(cfg);
+    }
+}
+
+// A read that adds no names writes nothing.
+TEST(LogosNames, NothingWrittenWhenNoneAreAdded) {
+    const fs::path cfg = namesConfig("none_added");
     lgpd::PackageDownloaderLib lib(cfg.string());
     lib.setFetcher(catalogFetcher("blockchain_module"));
+    ASSERT_TRUE(lib.registry().learnLogosNames(kCatalogNames).empty());
+    const std::string marker = json{{"marker", 1}}.dump();
+    std::ofstream(cfg) << marker;
+    EXPECT_TRUE(lib.registry().learnLogosNames({"Blockchain_UI", ""}).empty());
     lib.getCatalogJson();
-    EXPECT_EQ(sortedNames(lib.registry().logosNames()), kCatalogNames);
-    {
-        std::ifstream in(cfg);
-        const std::string body{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-        EXPECT_EQ(body, "{ not json");
-    }
-    std::ofstream(cfg) << json{{"repositories", json::array({json{{"url", kBRepo}}})}}.dump();
-    EXPECT_TRUE(lib.registry().learnLogosNames({}).empty());
-    const json saved = savedConfig(cfg);
-    EXPECT_EQ(saved.at("repositories").size(), 1u);
-    EXPECT_EQ(sortedNames(saved.at("logosNames").get<std::vector<std::string>>()), kCatalogNames);
-    std::error_code ec; fs::remove(cfg, ec);
+    EXPECT_EQ(fileBody(cfg), marker);
+    removeConfig(cfg);
 }
 
 // An instance that saves its settings keeps the names another saved meanwhile.
@@ -4740,30 +4920,297 @@ TEST(LogosNames, KeptWhenAnotherInstanceSavesItsCopy) {
     std::error_code ec; fs::remove(cfg, ec);
 }
 
-// The registry answers while Logos's index is read before it goes.
-TEST(LogosNames, RegistryAnswersWhileTheReadRuns) {
-    auto storage = std::make_shared<IndexStorageFetcher>();
-    storage->index = indexBody("storage_module");
-    std::promise<void> release;
-    storage->hold = release.get_future().share();
-    auto entered = storage->entered.get_future();
-    const fs::path cfg = namesConfig("unlocked");
-    lgpd::PackageDownloaderLib lib(cfg.string());
-    setUpIndexLib(lib, storage, lgpd::DownloadSource::Logos);
+// Instances that learn names in turn keep each other's: each save takes in
+// what is on disk.
+TEST(LogosNames, KeptWhenInstancesLearnInTurn) {
+    const fs::path cfg = namesConfig("together");
+    lgpd::PackageDownloaderLib one(cfg.string());
+    lgpd::PackageDownloaderLib two(cfg.string());
+    ASSERT_TRUE(one.registry().learnLogosNames({"wallet_ui"}).empty());
+    ASSERT_TRUE(two.registry().learnLogosNames({"tor_ui"}).empty());
+    EXPECT_EQ(sortedNames(savedConfig(cfg).at("logosNames").get<std::vector<std::string>>()),
+              std::vector<std::string>({"tor_ui", "wallet_ui"}));
+    EXPECT_EQ(sortedNames(two.registry().logosNames()),
+              std::vector<std::string>({"tor_ui", "wallet_ui"}));
+    removeConfig(cfg);
+}
 
-    std::string err = "unset";
-    std::thread remover([&] { err = lib.registry().removeRepository(lgpd::kDefaultRepositoryUrl); });
-    ASSERT_EQ(entered.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-    auto listed = std::async(std::launch::async, [&] { return lib.registry().list(); });
-    const bool answered = listed.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
-    release.set_value();
-    remover.join();
-    ASSERT_TRUE(answered);
-    EXPECT_EQ(listed.get().size(), 1u);
-    EXPECT_TRUE(err.empty()) << err;
+// The registry answers while Logos's catalog is read before it goes: its
+// logos-repo.json, then its index. Until the read is done the catalog stays
+// on, in the registry and the file: a call stopped there leaves it on, to be
+// read another time.
+TEST(LogosNames, RegistryAnswersWhileTheReadRuns) {
+    for (const char* held : {lgpd::kDefaultRepositoryUrl, kIndexUrl}) {
+        SCOPED_TRACE(held);
+        auto f = std::make_shared<ScriptedFetcher>();
+        std::promise<void> release;
+        f->holdFor = held;
+        f->hold = release.get_future().share();
+        auto entered = f->entered.get_future();
+        const fs::path cfg = namesConfig("unlocked");
+        std::ofstream(cfg) << json{{"followIncludes", true}}.dump();
+        lgpd::PackageDownloaderLib lib(cfg.string());
+        lib.setFetcher(f);
+
+        std::string err = "unset";
+        std::thread remover([&] { err = lib.registry().removeRepository(lgpd::kDefaultRepositoryUrl); });
+        const bool started = entered.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        bool answered = false;
+        std::vector<lgpd::Repository> rows;
+        bool savedOn = false;
+        if (started) {
+            auto listed = std::async(std::launch::async, [&] { return lib.registry().list(); });
+            answered = listed.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+            savedOn = !savedConfig(cfg).value("defaultRemoved", false);
+            release.set_value();
+            rows = listed.get();
+        } else {
+            release.set_value();
+        }
+        remover.join();
+        ASSERT_TRUE(started);
+        ASSERT_TRUE(answered);
+        EXPECT_EQ(rows.size(), 1u);
+        EXPECT_TRUE(savedOn);
+        EXPECT_TRUE(err.empty()) << err;
+        EXPECT_TRUE(lib.registry().list().empty());
+        EXPECT_EQ(sortedNames(lib.registry().logosNames()), kCatalogNames);
+        removeConfig(cfg);
+    }
+}
+
+// A change made while another reads Logos's names waits for it, so the later
+// one stays: an add or an enable that has returned isn't undone by the older
+// removal or disable landing after it.
+TEST(LogosNames, AChangeMadeDuringTheReadLandsAfterIt) {
+    for (const bool remove : {true, false}) {
+        SCOPED_TRACE(remove ? "removed, then added" : "turned off, then on");
+        auto f = std::make_shared<ScriptedFetcher>();
+        std::promise<void> release;
+        f->holdFor = kIndexUrl;
+        f->hold = release.get_future().share();
+        auto entered = f->entered.get_future();
+        const fs::path cfg = namesConfig("order");
+        lgpd::PackageDownloaderLib lib(cfg.string());
+        lib.setFetcher(f);
+        lgpd::RepositoryRegistry& registry = lib.registry();
+
+        std::string first = "unset";
+        std::thread older([&] {
+            first = remove ? registry.removeRepository(lgpd::kDefaultRepositoryUrl)
+                           : registry.setEnabled(lgpd::kDefaultRepositoryUrl, false);
+        });
+        const bool reading = entered.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        auto later = std::async(std::launch::async, [&] {
+            return remove ? registry.addRepository(lgpd::kDefaultRepositoryUrl)
+                          : registry.setEnabled(lgpd::kDefaultRepositoryUrl, true);
+        });
+        const bool overtook =
+            later.wait_for(std::chrono::milliseconds(300)) == std::future_status::ready;
+        release.set_value();
+        older.join();
+        const std::string second = later.get();
+        ASSERT_TRUE(reading);
+        EXPECT_FALSE(overtook);
+        EXPECT_TRUE(first.empty()) << first;
+        EXPECT_TRUE(second.empty()) << second;
+        const auto rows = registry.list();
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_TRUE(rows.front().enabled);
+        const json saved = savedConfig(cfg);
+        EXPECT_FALSE(saved.value("defaultRemoved", false));
+        EXPECT_FALSE(saved.value("defaultDisabled", false));
+        EXPECT_EQ(sortedNames(registry.logosNames()), kCatalogNames);
+        removeConfig(cfg);
+    }
+}
+
+// A fetcher or reader that throws doesn't stop Logos's catalog going.
+TEST(LogosNames, RemovedOrTurnedOffWhenTheReadThrows) {
+    for (const char* url : {lgpd::kDefaultRepositoryUrl, kIndexUrl}) {
+        for (const bool remove : {true, false}) {
+            SCOPED_TRACE(std::string(url) + (remove ? ", removed" : ", turned off"));
+            auto f = std::make_shared<ScriptedFetcher>();
+            f->throwFor = url;
+            const fs::path cfg = namesConfig("throws");
+            lgpd::PackageDownloaderLib lib(cfg.string());
+            lib.setFetcher(f);
+            const std::string err = remove
+                ? lib.registry().removeRepository(lgpd::kDefaultRepositoryUrl)
+                : lib.registry().setEnabled(lgpd::kDefaultRepositoryUrl, false);
+            EXPECT_TRUE(err.empty()) << err;
+            const auto rows = lib.registry().list();
+            EXPECT_TRUE(remove ? rows.empty() : rows.size() == 1 && !rows.front().enabled);
+            EXPECT_TRUE(lib.registry().logosNames().empty());
+            removeConfig(cfg);
+        }
+    }
+    const fs::path cfg = namesConfig("reader_throws");
+    lgpd::RepositoryRegistry registry(cfg.string());
+    registry.setFetcher(catalogFetcher("blockchain_module"));
+    registry.setIndexReader([](const lgpd::Repository&) -> std::string {
+        throw std::runtime_error("reader threw");
+    });
+    EXPECT_TRUE(registry.removeRepository(lgpd::kDefaultRepositoryUrl).empty());
+    EXPECT_TRUE(registry.list().empty());
+    EXPECT_TRUE(registry.logosNames().empty());
+    removeConfig(cfg);
+}
+
+// A registry no library reads indexes for doesn't read Logos's before it goes.
+TEST(LogosNames, NotReadWithoutAnIndexReader) {
+    const fs::path cfg = namesConfig("noreader");
+    auto mock = catalogFetcher("blockchain_module");
+    lgpd::RepositoryRegistry registry(cfg.string());
+    registry.setFetcher(mock);
+    EXPECT_TRUE(registry.removeRepository(lgpd::kDefaultRepositoryUrl).empty());
+    EXPECT_TRUE(registry.list().empty());
+    EXPECT_EQ(getsOf(*mock, lgpd::kDefaultRepositoryUrl), 0u);
+    EXPECT_EQ(getsOf(*mock, kIndexUrl), 0u);
+    EXPECT_TRUE(registry.logosNames().empty());
+    removeConfig(cfg);
+}
+
+// Logos's catalog saved by an older client as a user repository under
+// another spelling of its URL is read before it goes too, from Logos's own
+// URL, when it is the last way to Logos's catalog that is on.
+TEST(LogosNames, ReadAsLogossCatalogGoesUnderAnotherSpelling) {
+    const std::string spelled = std::string(lgpd::kDefaultRepositoryUrl) + "#catalog";
+    for (const bool remove : {true, false}) {
+        SCOPED_TRACE(remove ? "removed" : "turned off");
+        const fs::path cfg = namesConfig("legacy");
+        std::ofstream(cfg) << json{{"defaultRemoved", true},
+                                   {"repositories", json::array({json{{"url", spelled}}})}}.dump();
+        auto mock = catalogFetcher("blockchain_module");
+        lgpd::PackageDownloaderLib lib(cfg.string());
+        lib.setFetcher(mock);
+        const std::string err = remove ? lib.registry().removeRepository(spelled)
+                                       : lib.registry().setEnabled(spelled, false);
+        EXPECT_TRUE(err.empty()) << err;
+        const auto rows = lib.registry().list();
+        EXPECT_TRUE(remove ? rows.empty() : rows.size() == 1 && !rows.front().enabled);
+        EXPECT_EQ(sortedNames(lib.registry().logosNames()), kCatalogNames);
+        EXPECT_EQ(getsOf(*mock, spelled), 0u);
+        removeConfig(cfg);
+    }
+}
+
+// Not while another way to Logos's catalog stays on, nor once it is off.
+TEST(LogosNames, NotReadWhileAnotherWayToLogossCatalogStaysOn) {
+    const std::string spelled = std::string(lgpd::kDefaultRepositoryUrl) + "#catalog";
+    {
+        const fs::path cfg = namesConfig("two_ways");
+        std::ofstream(cfg) << json{{"repositories", json::array({json{{"url", spelled}}})}}.dump();
+        auto mock = catalogFetcher("blockchain_module");
+        lgpd::PackageDownloaderLib lib(cfg.string());
+        lib.setFetcher(mock);
+        EXPECT_TRUE(lib.registry().removeRepository(lgpd::kDefaultRepositoryUrl).empty());
+        EXPECT_EQ(getsOf(*mock, kIndexUrl), 0u);  // the row stays on
+        EXPECT_TRUE(lib.registry().removeRepository(spelled).empty());
+        EXPECT_EQ(getsOf(*mock, kIndexUrl), 1u);  // the last way to it
+        EXPECT_EQ(sortedNames(lib.registry().logosNames()), kCatalogNames);
+        removeConfig(cfg);
+    }
+    {
+        const fs::path cfg = namesConfig("row_off");
+        std::ofstream(cfg) << json{{"defaultRemoved", true},
+                                   {"repositories", json::array({json{{"url", spelled},
+                                                                      {"enabled", false}}})}}.dump();
+        auto mock = catalogFetcher("blockchain_module");
+        lgpd::PackageDownloaderLib lib(cfg.string());
+        lib.setFetcher(mock);
+        EXPECT_TRUE(lib.registry().removeRepository(spelled).empty());
+        EXPECT_EQ(getsOf(*mock, kIndexUrl), 0u);
+        EXPECT_TRUE(lib.registry().logosNames().empty());
+        removeConfig(cfg);
+    }
+    {
+        // The default removed: another catalog going, or one of two rows,
+        // leaves a way on; the last one going reads.
+        const std::string other = std::string(lgpd::kDefaultRepositoryUrl) + "#other";
+        const std::string acme = "https://acme.local/logos-repo.json";
+        const fs::path cfg = namesConfig("rows");
+        std::ofstream(cfg) << json{{"defaultRemoved", true},
+                                   {"repositories", json::array({json{{"url", spelled}},
+                                                                 json{{"url", other}},
+                                                                 json{{"url", acme}}})}}.dump();
+        auto mock = catalogFetcher("blockchain_module");
+        lgpd::PackageDownloaderLib lib(cfg.string());
+        lib.setFetcher(mock);
+        EXPECT_TRUE(lib.registry().removeRepository(acme).empty());
+        EXPECT_TRUE(lib.registry().setEnabled(spelled, false).empty());
+        EXPECT_EQ(getsOf(*mock, kIndexUrl), 0u);
+        EXPECT_TRUE(lib.registry().removeRepository(other).empty());
+        EXPECT_EQ(getsOf(*mock, kIndexUrl), 1u);
+        EXPECT_EQ(sortedNames(lib.registry().logosNames()), kCatalogNames);
+        std::map<std::string, bool> rows;
+        for (const auto& r : lib.registry().list()) rows[r.url] = r.enabled;
+        EXPECT_EQ(rows, (std::map<std::string, bool>{{spelled, false}}));
+        removeConfig(cfg);
+    }
+}
+
+// A row that can't be fetched isn't a way to Logos's catalog: removing the
+// default with only such a row left reads the names.
+TEST(LogosNames, ARowThatCantBeFetchedIsNoWayToLogossCatalog) {
+    const std::string path = "/logos-co/logos-modules-release/refs/heads/main/logos-repo.json";
+    for (const std::string& row : {"HTTPS://raw.githubusercontent.com" + path,
+                                   "https://raw.githubusercontent.com" + path + " "}) {
+        SCOPED_TRACE(row);
+        ASSERT_TRUE(lgpd::sameRepositoryUrl(row, lgpd::kDefaultRepositoryUrl));
+        const fs::path cfg = namesConfig("unfetchable");
+        std::ofstream(cfg) << json{{"repositories", json::array({json{{"url", row}}})}}.dump();
+        auto mock = catalogFetcher("blockchain_module");
+        lgpd::PackageDownloaderLib lib(cfg.string());
+        lib.setFetcher(mock);
+        EXPECT_TRUE(lib.registry().removeRepository(lgpd::kDefaultRepositoryUrl).empty());
+        EXPECT_EQ(sortedNames(lib.registry().logosNames()), kCatalogNames);
+        removeConfig(cfg);
+    }
+}
+
+// A read that fails before Logos's catalog goes isn't tried again: it would
+// only fail again, as slowly.
+TEST(LogosNames, NotReadTwiceWhenTheReadFails) {
+    const fs::path cfg = namesConfig("fails");
+    auto mock = std::make_shared<MockFetcher>();
+    mock->repoJson = catalogFetcher("blockchain_module")->repoJson;  // its index 404s
+    lgpd::PackageDownloaderLib lib(cfg.string());
+    lib.setFetcher(mock);
+    EXPECT_TRUE(lib.registry().removeRepository(lgpd::kDefaultRepositoryUrl).empty());
     EXPECT_TRUE(lib.registry().list().empty());
-    EXPECT_EQ(lib.registry().logosNames(), std::vector<std::string>({"storage_module"}));
-    std::error_code ec; fs::remove(cfg, ec);
+    EXPECT_EQ(getsOf(*mock, lgpd::kDefaultRepositoryUrl), 1u);
+    EXPECT_EQ(getsOf(*mock, kIndexUrl), 1u);
+    EXPECT_TRUE(lib.registry().logosNames().empty());
+    removeConfig(cfg);
+}
+
+// Two calls that take away the last two ways to Logos's catalog at once: one
+// of them is the last, and reads its names first.
+TEST(LogosNames, ReadWhenTheLastTwoWaysGoAtOnce) {
+    const std::string spelled = std::string(lgpd::kDefaultRepositoryUrl) + "#catalog";
+    for (int round = 0; round < 200; ++round) {
+        const fs::path cfg = namesConfig("race");
+        std::ofstream(cfg) << json{{"repositories", json::array({json{{"url", spelled}}})}}.dump();
+        lgpd::PackageDownloaderLib lib(cfg.string());
+        lib.setFetcher(catalogFetcher("blockchain_module"));
+        std::promise<void> go;
+        const std::shared_future<void> start = go.get_future().share();
+        std::thread a([&] {
+            start.wait();
+            lib.registry().removeRepository(lgpd::kDefaultRepositoryUrl);
+        });
+        std::thread b([&] {
+            start.wait();
+            lib.registry().setEnabled(spelled, false);
+        });
+        go.set_value();
+        a.join();
+        b.join();
+        const auto names = sortedNames(lib.registry().logosNames());
+        removeConfig(cfg);
+        ASSERT_EQ(names, kCatalogNames) << "round " << round;
+    }
 }
 
 // Removing or turning off another catalog doesn't read Logos's.
@@ -4782,9 +5229,10 @@ TEST(LogosNames, NotReadWhenAnotherCatalogGoes) {
     std::error_code ec; fs::remove(cfg, ec);
 }
 
-// The read before Logos's catalog goes fetches its index and not its includes
-// document, which can neither hold the removal up nor stop it.
-TEST(LogosNames, ReadBeforeRemovalSkipsTheIncludesDocument) {
+// The read before Logos's catalog goes fetches its index and not its
+// includes document: one that can't be parsed doesn't stop the names being
+// learned.
+TEST(LogosNames, ReadOnRemovalSkipsTheIncludesDocument) {
     auto mock = catalogFetcher("blockchain_module");
     auto repo = json::parse(mock->repoJson);
     repo["includesUrl"] = kRootIncludes;
@@ -4802,31 +5250,36 @@ TEST(LogosNames, ReadBeforeRemovalSkipsTheIncludesDocument) {
     std::error_code ec; fs::remove(cfg, ec);
 }
 
-// A row stored under exactly the URL a call names is the one it changes: older
+// A row stored under exactly the URL a call names is the one it changes, and
+// a user row under another spelling comes before Logos's catalog: older
 // clients compared URLs exactly, so a config can hold Logos's URL spelled
 // another way as a row of its own, or two spellings of one catalog.
 TEST(Registry, ARowStoredUnderExactlyTheUrlComesFirst) {
-    const std::string spelled = std::string(lgpd::kDefaultRepositoryUrl) + "/";
+    const std::string path = "/logos-co/logos-modules-release/refs/heads/main/logos-repo.json";
+    ASSERT_EQ(std::string(lgpd::kDefaultRepositoryUrl), "https://raw.githubusercontent.com" + path);
+    const std::string spelled = "https://RAW.githubusercontent.com" + path;
+    const std::string third = "https://raw.githubusercontent.com:443" + path;
     const std::string acme = "https://acme.local/logos-repo.json";
-    const std::string acmeSlash = acme + "/";
+    const std::string acmeCase = "https://ACME.local/logos-repo.json";
     auto mock = catalogFetcher("blockchain_module");
     {
         const fs::path cfg = namesConfig("exact");
         std::ofstream(cfg) << json{{"repositories", json::array({json{{"url", spelled}},
                                                                  json{{"url", acme}},
-                                                                 json{{"url", acmeSlash}}})}}.dump();
+                                                                 json{{"url", acmeCase}}})}}.dump();
         lgpd::PackageDownloaderLib lib(cfg.string());
         lib.setFetcher(mock);
         EXPECT_NE(lib.registry().addRepository(spelled).find("already registered"),
                   std::string::npos);
-        EXPECT_TRUE(lib.registry().setEnabled(acmeSlash, false).empty());
+        EXPECT_TRUE(lib.registry().setEnabled(acmeCase, false).empty());
+        EXPECT_TRUE(lib.registry().setEnabled(third, false).empty());  // the row, not the default
         EXPECT_TRUE(lib.registry().removeRepository(spelled).empty());
         std::map<std::string, bool> rows;
         for (const auto& r : lib.registry().list()) rows[r.url] = r.enabled;
         EXPECT_EQ(rows, (std::map<std::string, bool>{{lgpd::kDefaultRepositoryUrl, true},
-                                                     {acme, true}, {acmeSlash, false}}));
-        EXPECT_EQ(getsOf(*mock, kIndexUrl), 0u);  // a user row went, not Logos's catalog
-        std::error_code ec; fs::remove(cfg, ec);
+                                                     {acme, true}, {acmeCase, false}}));
+        EXPECT_EQ(getsOf(*mock, kIndexUrl), 0u);  // the default stayed on
+        removeConfig(cfg);
     }
     {
         const fs::path cfg = namesConfig("exact_removed");
@@ -4835,19 +5288,19 @@ TEST(Registry, ARowStoredUnderExactlyTheUrlComesFirst) {
         lgpd::PackageDownloaderLib lib(cfg.string());
         lib.setFetcher(mock);
         EXPECT_TRUE(lib.registry().setEnabled(spelled, false).empty());
-        EXPECT_TRUE(lib.registry().removeRepository(spelled).empty());
+        EXPECT_TRUE(lib.registry().removeRepository(third).empty());
         EXPECT_TRUE(lib.registry().list().empty());
-        std::error_code ec; fs::remove(cfg, ec);
+        removeConfig(cfg);
     }
 }
 
 TEST(Registry, UrlSpellings) {
     using lgpd::sameRepositoryUrl;
     const std::string u = "https://host.example/a/logos-repo.json";
-    EXPECT_TRUE(sameRepositoryUrl(u, " HTTPS://Host.Example:443/a/logos-repo.json/ "));
+    EXPECT_TRUE(sameRepositoryUrl(u, " HTTPS://Host.Example:443/a/logos-repo.json "));
     EXPECT_TRUE(sameRepositoryUrl(u, "https://host.example:/a/logos-repo.json"));
     EXPECT_TRUE(sameRepositoryUrl(u, u + "#top"));
-    EXPECT_TRUE(sameRepositoryUrl(u + "?q=1", "https://host.example/a/logos-repo.json/?q=1"));
+    EXPECT_TRUE(sameRepositoryUrl(u + "?q=1", "HTTPS://HOST.example/a/logos-repo.json?q=1"));
     EXPECT_TRUE(sameRepositoryUrl("https://[::1]:443/x", "https://[::1]/x"));
     EXPECT_TRUE(sameRepositoryUrl("https://user@HOST.example/x", "https://user@host.example/x"));
     EXPECT_FALSE(sameRepositoryUrl(u + "?q=/", u + "?q="));
@@ -4857,6 +5310,19 @@ TEST(Registry, UrlSpellings) {
     EXPECT_FALSE(sameRepositoryUrl("https://User@host.example/x", "https://user@host.example/x"));
     EXPECT_FALSE(sameRepositoryUrl(u, "http://host.example/a/logos-repo.json"));
     EXPECT_FALSE(sameRepositoryUrl(u, "https://host.example:8443/a/logos-repo.json"));
+    EXPECT_FALSE(sameRepositoryUrl(u, u + "/"));
+    EXPECT_FALSE(sameRepositoryUrl(u + "?q=1", "https://host.example/a/logos-repo.json/?q=1"));
+    // An '@' after the host is the path's or the query's, not a user part.
+    EXPECT_TRUE(sameRepositoryUrl("https://HOST.example/a@B/x", "https://host.example/a@B/x"));
+    EXPECT_FALSE(sameRepositoryUrl("https://host.example/a@B/x", "https://host.example/a@b/x"));
+    EXPECT_TRUE(sameRepositoryUrl("https://HOST.example?u=a@B", "https://host.example?u=a@B"));
+    // A '#' before the '?' makes the rest the fragment.
+    EXPECT_TRUE(sameRepositoryUrl("https://host.example/x#f?q=1", "https://host.example/x"));
+    // Without a scheme, only the spaces and the fragment go.
+    EXPECT_TRUE(sameRepositoryUrl(" host.example/x#f ", "host.example/x"));
+    EXPECT_FALSE(sameRepositoryUrl("HOST.example/x", "host.example/x"));
+    // :443 is https's alone.
+    EXPECT_FALSE(sameRepositoryUrl("http://host.example:443/x", "http://host.example/x"));
     EXPECT_FALSE(sameRepositoryUrl("", ""));
     EXPECT_FALSE(sameRepositoryUrl(" ", "  "));
 }

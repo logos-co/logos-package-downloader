@@ -11,8 +11,9 @@
 // The `logos-repo.json` and `index.json` shapes consumed here are
 // specified in logos-modules-release-tool's docs/catalog-format.md:
 // https://github.com/logos-co/logos-modules-release-tool/blob/main/docs/catalog-format.md
-// The client-side repository config (`{ defaultDisabled, repositories:
-// [{ url, enabled }] }`) is described in RepositoryRegistry::Impl below.
+// The client-side repository config (`{ defaultDisabled, defaultRemoved,
+// followIncludes, downloadSource, logosNames, repositories: [{ url, enabled }] }`)
+// is described in RepositoryRegistry::Impl below.
 
 #include "package_downloader_lib.h"
 #include "progress_throttle.h"
@@ -125,10 +126,20 @@ std::string asciiLower(std::string s) {
     return s;
 }
 
+// Whether `s` is UTF-8, which saving it as JSON needs.
+bool isUtf8(const std::string& s) {
+    try {
+        (void)json(s).dump();
+        return true;
+    } catch (const json::exception&) {
+        return false;
+    }
+}
+
 // `url` as sameRepositoryUrl() compares it: the scheme and host lowercased,
-// https's :443 or an empty port dropped, trailing slashes off the path, and
-// the fragment (never sent) dropped. The user part, path and query keep their
-// case.
+// https's :443 or an empty port dropped, and the fragment (never sent)
+// dropped. The user part, path and query stay as they are: a server may serve
+// `/a` and `/a/` differently.
 std::string repositoryUrlKey(const std::string& url) {
     const auto first = url.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return {};
@@ -147,10 +158,7 @@ std::string repositoryUrlKey(const std::string& url) {
         host.resize(host.size() - 4);
     else if (!host.empty() && host.back() == ':')
         host.pop_back();
-    const auto queryStart = std::min(s.find('?', pathStart), s.size());
-    std::string path = s.substr(pathStart, queryStart - pathStart);
-    while (!path.empty() && path.back() == '/') path.pop_back();
-    return scheme + "://" + user + host + path + s.substr(queryStart);
+    return scheme + "://" + user + host + s.substr(pathStart);
 }
 
 bool isLogosCatalogUrl(const std::string& url) {
@@ -939,9 +947,13 @@ struct RepositoryRegistry::Impl {
     DownloadSource downloadSource = DownloadSource::Any;
     std::vector<std::string> logosNames;      // persisted, only grows
     bool logosNamesUnsaved = false;
-    IndexReader indexReader;                  // reads Logos's index before the default goes
+    IndexReader indexReader;                  // reads Logos's index before its catalog goes
     std::shared_ptr<Fetcher> fetcher;
     mutable std::mutex mu;
+    // Held by add, remove and enable calls, before `mu` and across change()'s
+    // read, so a change made during the read lands after it. Never by reads:
+    // the one change() makes learns names through them.
+    std::mutex changeMu;
 
     // Bounds on the include walk. A catalog is third-party input, so the graph
     // it describes has to be assumed hostile or simply wrong: without a cap, a
@@ -1014,11 +1026,14 @@ struct RepositoryRegistry::Impl {
     }
 
     std::string writeConfig(const json& j) const {
+        // Before the file is emptied: dump() throws on a string that isn't
+        // UTF-8.
+        const std::string text = j.dump(2);
         std::error_code ec;
         fs::create_directories(fs::path(configPath).parent_path(), ec);
         std::ofstream f(configPath);
         if (!f.is_open()) return "cannot write config file: " + configPath;
-        f << j.dump(2);
+        f << text;
         return f.good() ? std::string() : ("write failed: " + configPath);
     }
 
@@ -1045,13 +1060,14 @@ struct RepositoryRegistry::Impl {
         return names;
     }
 
-    // Adds `names` to logosNames, each once (case-insensitively). Needs `mu`.
+    // Adds `names` to logosNames, each once (case-insensitively); one that
+    // isn't UTF-8 couldn't be saved. Needs `mu`.
     bool addNamesLocked(const std::vector<std::string>& names) {
         std::unordered_set<std::string> seen;
         for (const auto& n : logosNames) seen.insert(asciiLower(n));
         bool added = false;
         for (const auto& n : names) {
-            if (n.empty() || !seen.insert(asciiLower(n)).second) continue;
+            if (n.empty() || !isUtf8(n) || !seen.insert(asciiLower(n)).second) continue;
             logosNames.push_back(n);
             added = true;
         }
@@ -1085,14 +1101,14 @@ struct RepositoryRegistry::Impl {
         return err;
     }
 
-    // Whether `url` names the default: its URL however spelled, unless a user
-    // repository is stored under exactly that spelling (configs saved before
-    // URLs matched leniently can hold one). Needs `mu`.
+    // Whether `url` names the default: exactly its URL, or another spelling
+    // of it that no user repository matches (configs saved before URLs
+    // matched leniently can hold one spelled like it). Needs `mu`.
     bool namesDefaultLocked(const std::string& url) const {
         if (url == defaultRepo.url) return true;
         return sameRepositoryUrl(url, defaultRepo.url)
             && std::none_of(userRepos.begin(), userRepos.end(),
-                            [&](const Repository& r) { return r.url == url; });
+                            [&](const Repository& r) { return sameRepositoryUrl(r.url, url); });
     }
 
     // The user repository `url` names: the one stored under exactly that
@@ -1105,20 +1121,33 @@ struct RepositoryRegistry::Impl {
                             [&](const Repository& r) { return sameRepositoryUrl(r.url, url); });
     }
 
-    // Before Logos's catalog (`url`) is removed or turned off, its names, when
-    // none are known yet: nothing reads it until something needs it, so taking
-    // it away first would leave them unknown for good. Read through
-    // `indexReader`, as every index is; a read that fails lets it go all the
-    // same. Once it is off, its index isn't read.
-    void readLogosNamesBefore(const std::string& url) {
+    // Whether `r` is a user repository through which Logos's catalog is on:
+    // enabled, under a spelling of Logos's URL (older clients saved one as a
+    // row of its own) that can be fetched. One with spaces or an upper-case
+    // scheme never resolves.
+    static bool servesLogosCatalog(const Repository& r) {
+        return r.enabled && isHttpsUrl(r.url)
+            && r.url.find_first_of(" \t\r\n") == std::string::npos
+            && isLogosCatalogUrl(r.url);
+    }
+
+    // Whether Logos's catalog is on: the default, or a user repository that
+    // serves it. Needs `mu`.
+    bool logosCatalogOnLocked() const {
+        return (!defaultRemoved && !defaultDisabled)
+            || std::any_of(userRepos.begin(), userRepos.end(), servesLogosCatalog);
+    }
+
+    // Logos's names, when none are known yet, read from Logos's URL (not the
+    // spelling a row has) through `indexReader`, as every index is. A read
+    // that fails changes nothing.
+    void readLogosNames() {
         std::shared_ptr<Fetcher> f;
         IndexReader read;
         Repository logos;
         {
             std::lock_guard<std::mutex> lock(mu);
-            if (!persistent || !indexReader || defaultRemoved || defaultDisabled
-                || !logosNames.empty() || !namesDefaultLocked(url))
-                return;
+            if (!indexReader || !logosNames.empty()) return;
             f = fetcher;
             read = indexReader;
             logos = defaultRepo;
@@ -1132,6 +1161,61 @@ struct RepositoryRegistry::Impl {
             learnLocked(names);
         } catch (...) {
         }
+    }
+
+    // Removes what `url` names, or turns it on or off; empty or why it
+    // can't. Needs `mu`.
+    std::string changeLocked(const std::string& url, bool remove, bool enabled) {
+        if (namesDefaultLocked(url)) {
+            if (defaultRemoved) return "not registered: " + url;
+            if (remove) defaultRemoved = true;
+            else defaultDisabled = !enabled;
+            return {};
+        }
+        auto it = findUserRepoLocked(url);
+        if (it == userRepos.end()) return "not registered: " + url;
+        if (remove) userRepos.erase(it);
+        else it->enabled = enabled;
+        return {};
+    }
+
+    // Whether that change, made now, would turn Logos's catalog off. Tries it
+    // and puts everything back. Needs `mu`.
+    bool wouldTurnLogosOffLocked(const std::string& url, bool remove, bool enabled) {
+        if (!logosCatalogOnLocked()) return false;
+        const bool removed = defaultRemoved;
+        const bool disabled = defaultDisabled;
+        const std::vector<Repository> rows = userRepos;
+        const bool off = changeLocked(url, remove, enabled).empty() && !logosCatalogOnLocked();
+        defaultRemoved = removed;
+        defaultDisabled = disabled;
+        userRepos = rows;
+        return off;
+    }
+
+    // removeRepository() and setEnabled(). Nothing reads Logos's catalog until
+    // something needs it, so turning it off unread would leave its names
+    // unknown for good. A change that would turn it off with none known reads
+    // them first, and is made after: a call stopped during the read leaves
+    // the catalog on, to be read another time. Any other change is made under
+    // `mu` with that check, so no call at the same moment can make it the
+    // last way to go. Changes made meanwhile wait (`changeMu`), so one that
+    // has returned isn't undone by an older one still reading.
+    std::string change(const std::string& url, bool remove, bool enabled) {
+        const std::lock_guard<std::mutex> turn(changeMu);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (!persistent) return "no config file (pass --config <path>)";
+            if (!indexReader || !logosNames.empty()
+                || !wouldTurnLogosOffLocked(url, remove, enabled)) {
+                const std::string err = changeLocked(url, remove, enabled);
+                return err.empty() ? save() : err;
+            }
+        }
+        readLogosNames();
+        std::lock_guard<std::mutex> lock(mu);
+        const std::string err = changeLocked(url, remove, enabled);
+        return err.empty() ? save() : err;
     }
 
     // Resolve one repository's logos-repo.json (and its includes document,
@@ -1412,9 +1496,11 @@ std::string RepositoryRegistry::setDownloadSource(DownloadSource source) {
 }
 
 std::string RepositoryRegistry::addRepository(const std::string& url) {
+    const std::lock_guard<std::mutex> turn(impl_->changeMu);
     std::lock_guard<std::mutex> lock(impl_->mu);
     if (!impl_->persistent) return "no config file (pass --config <path>)";
     if (url.empty()) return "url is empty";
+    if (!isUtf8(url)) return "url is not UTF-8";
     if (impl_->namesDefaultLocked(url)) {
         if (!impl_->defaultRemoved && !impl_->defaultDisabled)
             return "already registered: " + url;
@@ -1442,33 +1528,11 @@ std::string RepositoryRegistry::addRepository(const std::string& url) {
 }
 
 std::string RepositoryRegistry::removeRepository(const std::string& url) {
-    impl_->readLogosNamesBefore(url);
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    if (!impl_->persistent) return "no config file (pass --config <path>)";
-    if (impl_->namesDefaultLocked(url)) {
-        if (impl_->defaultRemoved) return "not registered: " + url;
-        impl_->defaultRemoved = true;
-        return impl_->save();
-    }
-    auto it = impl_->findUserRepoLocked(url);
-    if (it == impl_->userRepos.end()) return "not registered: " + url;
-    impl_->userRepos.erase(it);
-    return impl_->save();
+    return impl_->change(url, true, false);
 }
 
 std::string RepositoryRegistry::setEnabled(const std::string& url, bool enabled) {
-    if (!enabled) impl_->readLogosNamesBefore(url);
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    if (!impl_->persistent) return "no config file (pass --config <path>)";
-    if (impl_->namesDefaultLocked(url)) {
-        if (impl_->defaultRemoved) return "not registered: " + url;
-        impl_->defaultDisabled = !enabled;
-        return impl_->save();
-    }
-    auto it = impl_->findUserRepoLocked(url);
-    if (it == impl_->userRepos.end()) return "not registered: " + url;
-    it->enabled = enabled;
-    return impl_->save();
+    return impl_->change(url, false, enabled);
 }
 
 std::string RepositoryRegistry::refresh() {
@@ -1617,7 +1681,7 @@ struct PackageDownloaderLib::Impl {
         readIndexesForRegistry();
     }
 
-    // The registry reads Logos's index before the default goes as every index
+    // The registry reads Logos's index before its catalog goes as every index
     // is read here, so the download source picks the transport.
     void readIndexesForRegistry() {
         registry.setIndexReader([this](const Repository& r) { return fetchIndex(r); });
@@ -1700,11 +1764,10 @@ struct PackageDownloaderLib::Impl {
         // Logos's own index, however its catalog is configured or included and
         // whichever transport served it, before any reader of it returns. A
         // throw here would leave those readers waiting.
-        if (fetched && isLogosCatalogUrl(r.url)) {
-            try {
+        try {
+            if (fetched && isLogosCatalogUrl(r.url))
                 registry.learnLogosNames(logosNamesInIndex(done.body));
-            } catch (...) {
-            }
+        } catch (...) {
         }
 
         {
